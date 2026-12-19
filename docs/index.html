@@ -217,6 +217,37 @@
       </div>
     </section>
 
+    <section class="card" id="security-privacy">
+      <h2>Security &amp; Privacy</h2>
+      <p class="sub">Built to be private by design — your messages, calls, photos, and camera feed never leave your local network.</p>
+      <div class="grid">
+        <div class="feat">
+          <h3>Zero Accounts, Zero Logins</h3>
+          <p>No Microsoft account, no Google account, and no registration. Just install, enter your 6-digit pairing PIN once, and you're linked.</p>
+        </div>
+        <div class="feat">
+          <h3>Zero Cloud or Telemetry</h3>
+          <p>Neither the Windows app nor the Android Companion phones home, collects analytics, or relays data through external servers. Traffic goes <strong>strictly between your paired PC and phone</strong> over local Wi-Fi.</p>
+        </div>
+        <div class="feat">
+          <h3>AES-256-GCM End-to-End Encryption</h3>
+          <p>Every sync payload, command, photo, file transfer, and camera frame is encrypted and authenticated with <strong>AES-256-GCM</strong> (Windows <code>bcrypt.dll</code> &harr; Android <code>javax.crypto</code>) using a per-PC 256-bit key and fresh 96-bit nonces.</p>
+        </div>
+        <div class="feat">
+          <h3>6-Digit Pairing PIN &amp; Beacon Pinning</h3>
+          <p>Pairing is protected by a rate-limited, time-expiring 6-digit PIN verified in constant time. Once paired, your phone pins your PC's unique ID and ignores all other UDP beacons on shared or public Wi-Fi.</p>
+        </div>
+        <div class="feat">
+          <h3>Strict Localhost Isolation</h3>
+          <p>Internal endpoints (<code>/state</code>, <code>/cmd</code>, <code>/camera.mjpeg</code>) are locked to <code>127.0.0.1</code> with <code>Host</code> header validation, and incoming file names on Android are sanitized against path traversal.</p>
+        </div>
+        <div class="feat">
+          <h3>100% Open Source</h3>
+          <p>Full Rust desktop, C++ DirectShow virtual camera, and Kotlin Android source code is public and inspectable right here on GitHub.</p>
+        </div>
+      </div>
+    </section>
+
     <footer>
       Built with Rust + Win32/GDI+ and Android Jetpack Compose • <a href="https://github.com/thexjacob/PhoneLink-Rust">github.com/thexjacob/PhoneLink-Rust</a>
     </footer>

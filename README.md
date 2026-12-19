@@ -64,6 +64,16 @@ Measured side-by-side on Windows 11 with both apps actively connected and syncin
 
 ---
 
+## Security & Privacy
+
+- **Zero Accounts, Zero Logins:** No Microsoft account, no Google account, and no cloud sign-in required.
+- **Strictly Local — Zero Telemetry or External Servers:** Neither the Windows app nor the Android Companion sends data anywhere on the internet. All SMS, calls, notifications, contacts, photos, files, clipboard items, and camera frames travel **strictly between your paired PC and your paired phone** over your local Wi-Fi network.
+- **AES-256-GCM End-to-End Encryption:** Every `/sync`, `/photo`, `/camera_frame`, and `/file` payload is encrypted and authenticated with AES-256-GCM (`bcrypt.dll` on Windows ↔ `javax.crypto` on Android) using a CSPRNG-generated 256-bit key and fresh 96-bit nonces.
+- **One-Time 6-Digit Pairing PIN & Beacon Pinning:** Rate-limited, auto-expiring 6-digit PIN verified in constant time. Once paired, Android pins your PC's unique ID and ignores all other UDP beacons on shared or public Wi-Fi.
+- **Strict Localhost Isolation & Sanitization:** Local-only routes (`/state`, `/cmd`, `/camera.mjpeg`) reject all non-`127.0.0.1` traffic and validate the `Host` header against DNS rebinding; incoming Android filenames strip all path separators.
+
+---
+
 ## Project Structure
 
 - `desktop/` — Native Rust Win32 + GDI+ desktop app & WinRust Start Menu side pane (`phonelink-rust.exe`)
