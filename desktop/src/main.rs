@@ -421,6 +421,28 @@ impl App {
                 self.ui.settings.save();
                 self.ui.toast = if self.ui.settings.follow_winrust_theme { "Side pane follows WinRust theme".into() } else { "Side pane uses PhoneLink dark theme".into() };
             }
+            ControlId::ToggleRunAtStartup => {
+                let on = !self.ui.settings.run_at_startup;
+                self.ui.settings.run_at_startup = on;
+                self.ui.settings.save();
+                let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                let dir = std::path::Path::new(&exe).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                let ps = if on {
+                    format!(
+                        "$act = New-ScheduledTaskAction -Execute '{}' -Argument '--winrust-pane' -WorkingDirectory '{}'; $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $cfg = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); Register-ScheduledTask -TaskName 'PhoneLinkRustPane' -Action $act -Trigger $trg -Settings $cfg -Force | Out-Null; Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'PhoneLinkRustPane' -Value '\"{}\" --winrust-pane' -ErrorAction SilentlyContinue",
+                        exe.replace('\'', "''"), dir.replace('\'', "''"), exe.replace('\'', "''")
+                    )
+                } else {
+                    "Unregister-ScheduledTask -TaskName 'PhoneLinkRustPane' -Confirm:$false -ErrorAction SilentlyContinue; Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'PhoneLinkRustPane' -ErrorAction SilentlyContinue".to_string()
+                };
+                std::thread::spawn(move || {
+                    let _ = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                        .creation_flags(0x0800_0000)
+                        .status();
+                });
+                self.ui.toast = if on { "Run at Windows Startup: On".into() } else { "Run at Windows Startup: Off".into() };
+            }
 
             // Side-pane specific
             ControlId::Refresh => { self.ui.toast = "Refreshing...".into(); self.trigger_poll(); }

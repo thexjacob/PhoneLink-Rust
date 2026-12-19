@@ -12,6 +12,7 @@ pub struct AppSettings {
     pub start_menu_pane: bool,
     pub quick_settings_pane: bool,
     pub follow_winrust_theme: bool,
+    pub run_at_startup: bool,
 }
 
 impl Default for AppSettings {
@@ -20,6 +21,7 @@ impl Default for AppSettings {
             start_menu_pane: true,
             quick_settings_pane: false,
             follow_winrust_theme: true,
+            run_at_startup: true,
         }
     }
 }
@@ -44,6 +46,7 @@ impl AppSettings {
                         "start_menu_pane" => s.start_menu_pane = on,
                         "quick_settings_pane" => s.quick_settings_pane = on,
                         "follow_winrust_theme" => s.follow_winrust_theme = on,
+                        "run_at_startup" => s.run_at_startup = on,
                         _ => {}
                     }
                 }
@@ -54,10 +57,11 @@ impl AppSettings {
 
     pub fn save(&self) {
         let txt = format!(
-            "start_menu_pane={}\nquick_settings_pane={}\nfollow_winrust_theme={}\n",
+            "start_menu_pane={}\nquick_settings_pane={}\nfollow_winrust_theme={}\nrun_at_startup={}\n",
             if self.start_menu_pane { 1 } else { 0 },
             if self.quick_settings_pane { 1 } else { 0 },
             if self.follow_winrust_theme { 1 } else { 0 },
+            if self.run_at_startup { 1 } else { 0 },
         );
         let _ = std::fs::write(Self::path(), txt);
     }
@@ -144,6 +148,7 @@ pub enum ControlId {
     ToggleStartPane,
     ToggleQuickPane,
     ToggleWinRustTheme,
+    ToggleRunAtStartup,
     // Side-pane specific
     OpenFullApp,
     Refresh,
@@ -623,10 +628,11 @@ impl UiState {
             AppTab::Settings => {
                 let sx = SIDE_W + 28.0;
                 let sw = (w - SIDE_W - 56.0).min(640.0).max(300.0);
-                hits.push(HitRect { id: ControlId::ToggleStartPane, x: sx, y: 74.0, w: sw, h: 58.0 });
-                hits.push(HitRect { id: ControlId::ToggleQuickPane, x: sx, y: 142.0, w: sw, h: 58.0 });
-                hits.push(HitRect { id: ControlId::ToggleWinRustTheme, x: sx, y: 210.0, w: sw, h: 58.0 });
-                hits.push(HitRect { id: ControlId::PairPhone, x: sx + 16.0, y: 360.0, w: 210.0, h: 34.0 });
+                hits.push(HitRect { id: ControlId::ToggleRunAtStartup, x: sx, y: 74.0, w: sw, h: 58.0 });
+                hits.push(HitRect { id: ControlId::ToggleStartPane, x: sx, y: 142.0, w: sw, h: 58.0 });
+                hits.push(HitRect { id: ControlId::ToggleQuickPane, x: sx, y: 210.0, w: sw, h: 58.0 });
+                hits.push(HitRect { id: ControlId::ToggleWinRustTheme, x: sx, y: 278.0, w: sw, h: 58.0 });
+                hits.push(HitRect { id: ControlId::PairPhone, x: sx + 16.0, y: 428.0, w: 210.0, h: 34.0 });
             }
         }
 
@@ -1496,9 +1502,10 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         let sx = SIDE_W + 28.0;
                         let sw = (w - SIDE_W - 56.0).min(640.0).max(300.0);
                         draw_text(g, "Settings", 18.0, true, white, sx, 18.0, 260.0, 28.0, false);
-                        draw_text(g, "WinRust Side Pane", 12.0, true, muted, sx, 50.0, 260.0, 18.0, false);
+                        draw_text(g, "Startup & WinRust Side Pane", 12.0, true, muted, sx, 50.0, 320.0, 18.0, false);
 
                         let rows = [
+                            (ControlId::ToggleRunAtStartup, "Run at Windows Startup", "Start PhoneLink Rust automatically in the background when you sign in", ui.settings.run_at_startup),
                             (ControlId::ToggleStartPane, "Start Menu Side Pane", "Show PhoneLink companion beside WinRust's Start Menu", ui.settings.start_menu_pane),
                             (ControlId::ToggleQuickPane, "Quick Settings Side Pane", "Show PhoneLink companion beside WinRust's Quick Settings panel", ui.settings.quick_settings_pane),
                             (ControlId::ToggleWinRustTheme, "Follow WinRust Theme", "Automatically match WinRust's active colors and corner style", ui.settings.follow_winrust_theme),
@@ -1509,7 +1516,6 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                                 stroke_round_rect(g, border, 1.0, r.x, r.y, r.w, r.h, 12.0);
                                 draw_text(g, title, 13.0, true, white, r.x + 16.0, r.y + 10.0, r.w - 90.0, 19.0, false);
                                 draw_text(g, desc, 11.5, false, muted, r.x + 16.0, r.y + 30.0, r.w - 90.0, 17.0, false);
-                                // Toggle switch pill
                                 let tx = r.x + r.w - 58.0;
                                 let ty = r.y + (r.h - 24.0) * 0.5;
                                 fill_round_rect(g, if on { accent } else { argb(255, 62, 64, 70) }, tx, ty, 42.0, 24.0, 12.0);
@@ -1519,9 +1525,9 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         }
 
                         // Security & Pairing card
-                        draw_text(g, "Security & Privacy", 12.0, true, muted, sx, 286.0, 260.0, 18.0, false);
-                        fill_round_rect(g, card_bg, sx, 310.0, sw, 102.0, 12.0);
-                        stroke_round_rect(g, border, 1.0, sx, 310.0, sw, 102.0, 12.0);
+                        draw_text(g, "Security & Privacy", 12.0, true, muted, sx, 354.0, 260.0, 18.0, false);
+                        fill_round_rect(g, card_bg, sx, 378.0, sw, 102.0, 12.0);
+                        stroke_round_rect(g, border, 1.0, sx, 378.0, sw, 102.0, 12.0);
                         let pstatus = if let Some(pin) = phone.active_pair_pin() {
                             format!("Pairing Open — Enter PIN {pin} on your phone")
                         } else if phone.pair_cfg.paired {
@@ -1529,8 +1535,8 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         } else {
                             "Not paired yet — generate a 6-digit PIN below".to_string()
                         };
-                        draw_text(g, &pstatus, 12.5, true, if phone.active_pair_pin().is_some() { argb(255, 255, 214, 102) } else { green }, sx + 16.0, 322.0, sw - 32.0, 20.0, false);
-                        draw_text(g, "Zero cloud accounts. All data stays strictly between your paired PC and phone.", 11.5, false, muted, sx + 16.0, 341.0, sw - 32.0, 16.0, false);
+                        draw_text(g, &pstatus, 12.5, true, if phone.active_pair_pin().is_some() { argb(255, 255, 214, 102) } else { green }, sx + 16.0, 390.0, sw - 32.0, 20.0, false);
+                        draw_text(g, "Zero cloud accounts. All data stays strictly between your paired PC and phone.", 11.5, false, muted, sx + 16.0, 409.0, sw - 32.0, 16.0, false);
                         if let Some(r) = hits.iter().rev().find(|h| h.id == ControlId::PairPhone && h.y > 200.0) {
                             fill_round_rect(g, if ui.hover_id == Some(ControlId::PairPhone) { sel_bg } else { accent }, r.x, r.y, r.w, r.h, 17.0);
                             draw_text(g, "Generate 6-Digit Pairing PIN", 12.0, true, white, r.x, r.y, r.w, r.h, true);
