@@ -1,4 +1,5 @@
 desktop/target/
+desktop/installer/target/
 android/.gradle/
 android/build/
 android/app/build/

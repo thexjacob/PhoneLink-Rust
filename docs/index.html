@@ -12,7 +12,7 @@
       --text: #f4f4f8;
       --muted: #a1a4b5;
       --orange: #ff7210;
-      --blue: #3b82f6;
+      --blue: #0a84ff;
       --green: #4ade80;
       --gold: #f5b424;
     }
@@ -24,9 +24,9 @@
       line-height: 1.6;
       min-height: 100vh;
     }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 56px 24px 80px; }
-    .hero { text-align: center; margin-bottom: 56px; }
-    .hero img {
+    .wrap { max-width: 1020px; margin: 0 auto; padding: 56px 24px 80px; }
+    .hero { text-align: center; margin-bottom: 48px; }
+    .hero img.icon {
       width: 112px; height: 112px; border-radius: 24px;
       box-shadow: 0 18px 48px rgba(255, 114, 16, 0.25);
       margin-bottom: 22px;
@@ -35,11 +35,13 @@
     .hero p { font-size: 1.15rem; color: var(--muted); max-width: 680px; margin: 0 auto 28px; }
     .cta { display: inline-flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
     .btn {
-      display: inline-block; padding: 12px 24px; border-radius: 10px;
-      font-weight: 600; text-decoration: none; font-size: 0.98rem; transition: transform 0.15s;
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 12px 22px; border-radius: 10px;
+      font-weight: 600; text-decoration: none; font-size: 0.96rem; transition: transform 0.15s;
     }
     .btn:hover { transform: translateY(-2px); }
     .btn-primary { background: var(--orange); color: #fff; }
+    .btn-android { background: var(--blue); color: #fff; }
     .btn-secondary { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
 
     .card {
@@ -48,6 +50,12 @@
     }
     h2 { font-size: 1.5rem; margin-bottom: 14px; letter-spacing: -0.02em; }
     .sub { color: var(--muted); margin-bottom: 22px; font-size: 0.96rem; }
+
+    .showcase { display: grid; grid-template-columns: 1fr; gap: 22px; }
+    .shot { background: #14141a; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+    .shot img { width: 100%; display: block; }
+    .shot-cap { padding: 14px 18px; font-size: 0.92rem; color: var(--muted); border-top: 1px solid var(--border); }
+    .shot-cap strong { color: var(--text); }
 
     .bars { display: flex; flex-direction: column; gap: 18px; margin-bottom: 24px; }
     .bar-row { display: flex; flex-direction: column; gap: 6px; }
@@ -82,12 +90,28 @@
 <body>
   <div class="wrap">
     <section class="hero">
-      <img src="assets/icon.jpg" alt="PhoneLink Rust Icon" />
+      <img class="icon" src="assets/icon.jpg" alt="PhoneLink Rust Icon" />
       <h1>PhoneLink Rust</h1>
-      <p>A blazing-fast native Rust replacement for Windows Phone Link — complete with an automatic same-Wi-Fi Android Companion app and a WinRust Start Menu side-pane mod.</p>
+      <p>An ultra-lightweight native Rust replacement for Windows Phone Link — with a 3-column frosted-glass UI, automatic same-Wi-Fi Android Companion APK, and a theme-synced WinRust Start Menu side pane.</p>
       <div class="cta">
-        <a class="btn btn-primary" href="https://github.com/thexjacob/PhoneLink-Rust">View on GitHub</a>
-        <a class="btn btn-secondary" href="#benchmark">See RAM Benchmark</a>
+        <a class="btn btn-primary" href="https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Rust-Setup-v1.0.0.exe">Download Windows Installer (.exe)</a>
+        <a class="btn btn-android" href="https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Companion-v1.0.0.apk">Download Android APK (.apk)</a>
+        <a class="btn btn-secondary" href="https://github.com/thexjacob/PhoneLink-Rust">View Source on GitHub</a>
+      </div>
+    </section>
+
+    <section class="card" id="screenshots">
+      <h2>Screenshots</h2>
+      <p class="sub">Pure Win32 + GDI+ native rendering with crisp Per-Monitor HiDPI V2 scaling — zero WebView2 or Electron overhead.</p>
+      <div class="showcase">
+        <div class="shot">
+          <img src="assets/screenshot-desktop.jpg" alt="PhoneLink Rust 3-column desktop UI" />
+          <div class="shot-cap"><strong>3-Column Frosted-Glass Desktop App</strong> — Quick device controls (DND, Ringer, Clipboard, Find Phone, Send Files, Screenshot), badge-counted navigation, live Now Playing media widget, and full SMS conversations.</div>
+        </div>
+        <div class="shot">
+          <img src="assets/screenshot-pane.jpg" alt="PhoneLink Rust WinRust Start Menu Side Pane" />
+          <div class="shot-cap"><strong>WinRust Start Menu Side Pane</strong> — Snaps beside WinRust's Start Menu automatically and syncs live with your active WinRust theme, colors, and corner style.</div>
+        </div>
       </div>
     </section>
 
@@ -136,8 +160,8 @@
           <div class="stat-desc">Less Working Set (25.6 MB vs 559.6 MB)</div>
         </div>
         <div class="stat">
-          <div class="stat-num gold">~530 KB</div>
-          <div class="stat-desc">Native Rust + Win32/GDI+ Binary</div>
+          <div class="stat-num gold">~1 MB</div>
+          <div class="stat-desc">Self-Contained Windows Installer</div>
         </div>
       </div>
 
@@ -160,27 +184,27 @@
       <div class="grid">
         <div class="feat">
           <h3>Automatic Wi-Fi Discovery</h3>
-          <p>UDP LAN beacon auto-connects your Android phone whenever both devices share the same Wi-Fi network — zero manual IP setup.</p>
+          <p>UDP LAN beacon auto-connects your Android phone whenever both devices share the same Wi-Fi network — zero cloud accounts or manual IP setup.</p>
+        </div>
+        <div class="feat">
+          <h3>2×3 Quick Controls &amp; Now Playing</h3>
+          <p>Toggle Do Not Disturb, cycle Ringer mode, ring/find your phone, sync PC clipboard, send files, and control phone media playback right from the sidebar.</p>
         </div>
         <div class="feat">
           <h3>Full SMS Conversations</h3>
-          <p>Split-pane Windows Phone Link layout with search, contact avatars, dynamic multi-line chat bubbles, and instant SMS replies.</p>
+          <p>Searchable threads with colorful initial avatars, timestamps, iMessage-style chat bubbles, file attachments, and instant SMS replies.</p>
         </div>
         <div class="feat">
-          <h3>Calls &amp; Recent Photos</h3>
-          <p>Browse recent call logs, dial directly from your PC, and view synced camera thumbnails from your phone.</p>
+          <h3>Notifications, Pin &amp; Inline Reply</h3>
+          <p>Expand notifications in a detail pane, pin important alerts, dismiss on your phone, or reply inline to supported apps.</p>
         </div>
         <div class="feat">
-          <h3>Live Notifications &amp; Dismiss</h3>
-          <p>Mirror Android notifications in real time and dismiss them directly on your phone with one click.</p>
+          <h3>Calls, Dialpad &amp; Contacts</h3>
+          <p>Per-contact call history cards, a built-in numeric dialpad, and a searchable phone Contacts directory.</p>
         </div>
         <div class="feat">
-          <h3>WinRust Start Menu Side Pane</h3>
-          <p>Includes a WinRust mod that snaps a matching dark-glass companion pane beside WinRust's Start Menu whenever Start opens.</p>
-        </div>
-        <div class="feat">
-          <h3>Quick Tools &amp; File Drop</h3>
-          <p>Ring / Find My Phone, send PC clipboard to phone, capture screenshots, and drag-and-drop files straight to Downloads.</p>
+          <h3>Theme-Synced WinRust Side Pane</h3>
+          <p>Snaps beside WinRust's Start Menu automatically and follows all 11 WinRust themes plus custom <code>colors.txt</code> overrides.</p>
         </div>
       </div>
     </section>
