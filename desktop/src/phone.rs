@@ -1,14 +1,58 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static ACTIVE_LAN_CONNS: AtomicUsize = AtomicUsize::new(0);
+static PER_IP_CONNS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+static LOCAL_TOKEN: OnceLock<String> = OnceLock::new();
+static C2P_SEQ: OnceLock<AtomicU64> = OnceLock::new();
+const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_CONNS_PER_IP: usize = 4;
+
+pub fn local_token() -> &'static str {
+    LOCAL_TOKEN.get_or_init(load_or_create_local_token).as_str()
+}
+
+pub fn camera_mjpeg_url() -> String {
+    format!("http://127.0.0.1:{WIFI_SYNC_PORT}/camera.mjpeg?token={}", local_token())
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn local_lan_ipv4() -> String {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip().to_string();
+                if !ip.starts_with("127.") && ip != "0.0.0.0" {
+                    return ip;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn next_c2p_seq() -> u64 {
+    let counter = C2P_SEQ.get_or_init(|| AtomicU64::new((unix_now_secs() << 20).max(1)));
+    counter.fetch_add(1, Ordering::AcqRel)
+}
 
 use crate::camera::SharedCameraWriter;
-use crate::crypto::{aes_gcm_decrypt, aes_gcm_encrypt, constant_time_eq, generate_pin, hex_encode, PairConfig};
+use crate::crypto::{
+    aes_gcm_decrypt_v2, aes_gcm_encrypt_v2, aes_gcm_encrypt_v2_aad, compute_sas,
+    constant_time_eq, constant_time_eq_bytes, generate_pin, hex_decode, hex_encode,
+    hkdf_sha256_32, hmac_sha256, load_or_create_local_token, EcdhKeyPair, PairConfig,
+    ReplayWindow, SessionKeys,
+};
 
 static SHM_WRITER: OnceLock<Mutex<Option<SharedCameraWriter>>> = OnceLock::new();
 
@@ -67,6 +111,7 @@ pub struct MessageItem {
     pub body: String,
     pub is_me: bool,
     pub time_str: String,
+    pub date_sec: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +159,15 @@ pub struct PendingFile {
 }
 
 #[derive(Clone, Debug)]
+pub struct PendingSas {
+    pub phone_pub: [u8; 65],
+    pub shared: [u8; 32],
+    pub sas: String,
+    pub approved: bool,
+    pub created: Instant,
+}
+
+#[derive(Clone, Debug)]
 pub struct PhoneState {
     pub transport: Transport,
     pub device_name: String,
@@ -146,8 +200,14 @@ pub struct PhoneState {
     pub is_server_owner: bool,
     pub pair_cfg: PairConfig,
     pub pair_pin: String,
+    pub pair_ecdh: Option<EcdhKeyPair>,
+    pub pair_fp_remote: String,
+    pub pending_sas: Option<PendingSas>,
+    pub pending_sas_remote: String,
     pub pair_until: Option<Instant>,
-    pub pair_attempts: u32,
+    pub pair_attempts_by_ip: HashMap<String, u32>,
+    pub p2c_replay: ReplayWindow,
+    pub cam_replay: ReplayWindow,
     pub phone_clip_seq: u64,
     pub phone_clip_text: String,
     pub incoming_event_seq: u64,
@@ -159,10 +219,10 @@ pub struct PhoneState {
 impl PhoneState {
     pub fn new() -> Self {
         let pair_cfg = PairConfig::load_or_create();
-        let (pair_pin, pair_until) = if pair_cfg.paired {
-            (String::new(), None)
+        let (pair_pin, pair_ecdh, pair_until) = if pair_cfg.paired {
+            (String::new(), None, None)
         } else {
-            (generate_pin(), Some(Instant::now() + Duration::from_secs(600)))
+            (generate_pin(), EcdhKeyPair::generate(), Some(Instant::now() + Duration::from_secs(600)))
         };
         Self {
             transport: Transport::None,
@@ -196,8 +256,14 @@ impl PhoneState {
             is_server_owner: false,
             pair_cfg,
             pair_pin,
+            pair_ecdh,
+            pair_fp_remote: String::new(),
+            pending_sas: None,
+            pending_sas_remote: String::new(),
             pair_until,
-            pair_attempts: 0,
+            pair_attempts_by_ip: HashMap::new(),
+            p2c_replay: ReplayWindow::default(),
+            cam_replay: ReplayWindow::default(),
             phone_clip_seq: 0,
             phone_clip_text: String::new(),
             incoming_event_seq: 0,
@@ -213,6 +279,31 @@ impl PhoneState {
         } else {
             None
         }
+    }
+
+    pub fn active_pair_fp(&self) -> Option<&str> {
+        if self.active_pair_pin().is_none() {
+            return None;
+        }
+        if let Some(ref kp) = self.pair_ecdh {
+            Some(kp.fp_hex.as_str())
+        } else if !self.pair_fp_remote.is_empty() {
+            Some(self.pair_fp_remote.as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn active_pending_sas(&self) -> Option<&str> {
+        if let Some(ref ps) = self.pending_sas {
+            if !ps.approved && ps.created.elapsed() < Duration::from_secs(120) {
+                return Some(ps.sas.as_str());
+            }
+        }
+        if !self.pending_sas_remote.is_empty() {
+            return Some(self.pending_sas_remote.as_str());
+        }
+        None
     }
 
     pub fn total_camera_rot(&self) -> i32 {
@@ -281,6 +372,8 @@ impl PhoneState {
         out.push_str(&format!("camera_rot={}\n", self.camera_auto_rot));
         out.push_str(&format!("camera_user_rot={}\n", self.camera_user_rot));
         out.push_str(&format!("pair_pin={}\n", self.active_pair_pin().unwrap_or("")));
+        out.push_str(&format!("pair_fp={}\n", self.active_pair_fp().unwrap_or("")));
+        out.push_str(&format!("pending_sas={}\n", self.active_pending_sas().unwrap_or("")));
         out.push_str(&format!("fresh={}\n", if self.wifi_is_fresh() { 1 } else { 0 }));
         out.push_str(&format!("phone_clip_seq={}\n", self.phone_clip_seq));
         if !self.phone_clip_text.is_empty() {
@@ -311,8 +404,8 @@ impl PhoneState {
         }
         for m in &self.messages {
             out.push_str(&format!(
-                "sms={}\t{}\t{}\t{}\t{}\n",
-                m.address, m.sender, if m.is_me { 1 } else { 0 }, m.body, m.time_str
+                "sms={}\t{}\t{}\t{}\t{}\t{}\n",
+                m.address, m.sender, if m.is_me { 1 } else { 0 }, m.body, m.time_str, m.date_sec
             ));
         }
         for c in &self.calls {
@@ -365,9 +458,24 @@ pub fn sanitize_filename(raw: &str) -> String {
     let mut out: String = base
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')') { c } else { '_' })
+        .take(120)
         .collect();
     out = out.trim().trim_matches('.').to_string();
-    if out.is_empty() { "file.bin".to_string() } else { out }
+    if out.is_empty() {
+        return "file.bin".to_string();
+    }
+    let stem_upper = out.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if is_reserved {
+        format!("_{out}")
+    } else {
+        out
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -412,6 +520,28 @@ pub fn full_photo_path(name: &str) -> Option<PathBuf> {
     let safe = sanitize_filename(name);
     let p = full_photos_dir().join(&safe);
     if p.is_file() { Some(p) } else { None }
+}
+
+fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("jpg")
+    } else if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("png")
+    } else {
+        None
+    }
+}
+
+fn safe_image_filename(raw: &str, ext: &str) -> String {
+    let clean = sanitize_filename(raw);
+    let stem = clean.rsplit_once('.').map(|(s, _)| s).unwrap_or(&clean).trim();
+    let base = if stem.is_empty() { "photo" } else { stem };
+    format!("{base}.{ext}")
+}
+
+fn write_motw(path: &PathBuf) {
+    let ads = format!("{}:Zone.Identifier", path.to_string_lossy());
+    let _ = std::fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 
 fn open_safe_url(url: &str) -> bool {
@@ -471,22 +601,84 @@ pub fn spawn_wifi_companion_server(state: Arc<Mutex<PhoneState>>, on_update: Box
     std::thread::spawn(move || match TcpListener::bind(("0.0.0.0", WIFI_SYNC_PORT)) {
         Ok(listener) => {
             if let Ok(mut s) = state.lock() { s.is_server_owner = true; }
-            let pc_id = state.lock().ok().map(|s| s.pair_cfg.pc_id.clone()).unwrap_or_default();
+            let beacon_state = Arc::clone(&state);
             std::thread::spawn(move || {
                 let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return };
                 let _ = sock.set_broadcast(true);
                 let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WinRust-PC".to_string());
-                let beacon = format!("{{\"phonelink\":\"pc\",\"id\":\"{}\",\"host\":\"{}\",\"port\":{},\"enc\":1}}", pc_id, host, WIFI_SYNC_PORT);
                 let target = SocketAddr::from(([255, 255, 255, 255], WIFI_BEACON_PORT));
                 loop {
+                    let (pc_id, paired, beacon_key) = beacon_state
+                        .lock()
+                        .ok()
+                        .map(|s| (s.pair_cfg.pc_id.clone(), s.pair_cfg.paired, SessionKeys::derive(&s.pair_cfg.key).beacon))
+                        .unwrap_or_else(|| (String::new(), false, [0u8; 32]));
+                    let lan_ip = local_lan_ipv4();
+                    let ts = unix_now_secs();
+                    let mac_hex = if paired && !lan_ip.is_empty() {
+                        let msg = format!("{pc_id}:{lan_ip}:{WIFI_SYNC_PORT}:{host}:{ts}");
+                        hmac_sha256(&beacon_key, msg.as_bytes()).map(|m| hex_encode(&m)).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let beacon = format!(
+                        "{{\"phonelink\":\"pc\",\"id\":\"{}\",\"ip\":\"{}\",\"host\":\"{}\",\"port\":{},\"enc\":2,\"ts\":{},\"mac\":\"{}\"}}",
+                        pc_id, lan_ip, host, WIFI_SYNC_PORT, ts, mac_hex
+                    );
                     let _ = sock.send_to(beacon.as_bytes(), target);
                     std::thread::sleep(Duration::from_secs(3));
                 }
             });
             for stream in listener.incoming().flatten() {
+                let peer_ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+                let is_loopback = peer_ip == "127.0.0.1";
+                if !is_loopback {
+                    let prev = ACTIVE_LAN_CONNS.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONCURRENT_CONNS {
+                        ACTIVE_LAN_CONNS.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
+                    let ip_map = PER_IP_CONNS.get_or_init(|| Mutex::new(HashMap::new()));
+                    let allowed_ip = if let Ok(mut m) = ip_map.lock() {
+                        let cnt = m.entry(peer_ip.clone()).or_insert(0);
+                        if *cnt >= MAX_CONNS_PER_IP {
+                            false
+                        } else {
+                            *cnt += 1;
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if !allowed_ip {
+                        ACTIVE_LAN_CONNS.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
+                }
                 let st = Arc::clone(&state);
                 let cb = Arc::clone(&on_update);
-                std::thread::spawn(move || handle_wifi_client(stream, &st, &*cb));
+                std::thread::spawn(move || {
+                    struct ConnGuard(String, bool);
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            if !self.1 {
+                                ACTIVE_LAN_CONNS.fetch_sub(1, Ordering::AcqRel);
+                                if let Some(m) = PER_IP_CONNS.get() {
+                                    if let Ok(mut g) = m.lock() {
+                                        if let Some(c) = g.get_mut(&self.0) {
+                                            *c = c.saturating_sub(1);
+                                            if *c == 0 { g.remove(&self.0); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _guard = ConnGuard(peer_ip, is_loopback);
+                    handle_wifi_client(stream, &st, &*cb);
+                });
             }
         }
         Err(_) => loop {
@@ -499,12 +691,13 @@ pub fn spawn_wifi_companion_server(state: Arc<Mutex<PhoneState>>, on_update: Box
 fn pull_local_daemon_state(state: &Arc<Mutex<PhoneState>>) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], WIFI_SYNC_PORT)), Duration::from_millis(600)) else { return false };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    if stream.write_all(b"GET /state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_err() { return false; }
+    let req = format!("GET /state HTTP/1.1\r\nHost: localhost\r\nX-PL-Local-Token: {}\r\nConnection: close\r\n\r\n", local_token());
+    if stream.write_all(req.as_bytes()).is_err() { return false; }
     let mut buf = Vec::new();
     let _ = stream.read_to_end(&mut buf);
     let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
     let body = String::from_utf8_lossy(&buf[pos + 4..]);
-    let (mut ip, mut fresh, mut pin) = (String::new(), false, String::new());
+    let (mut ip, mut fresh, mut pin, mut pair_fp, mut pending_sas) = (String::new(), false, String::new(), String::new(), String::new());
     let (mut pclip_seq, mut pclip_txt) = (0u64, String::new());
     let (mut ev_seq, mut ev_title, mut ev_body) = (0u64, String::new(), String::new());
     let mut fp_seq = 0u64;
@@ -512,6 +705,8 @@ fn pull_local_daemon_state(state: &Arc<Mutex<PhoneState>>) -> bool {
         if let Some(v) = l.strip_prefix("ip=") { ip = v.trim().to_string(); }
         else if let Some(v) = l.strip_prefix("fresh=") { fresh = v.trim() == "1"; }
         else if let Some(v) = l.strip_prefix("pair_pin=") { pin = v.trim().to_string(); }
+        else if let Some(v) = l.strip_prefix("pair_fp=") { pair_fp = v.trim().to_string(); }
+        else if let Some(v) = l.strip_prefix("pending_sas=") { pending_sas = v.trim().to_string(); }
         else if let Some(v) = l.strip_prefix("phone_clip_seq=") { pclip_seq = v.trim().parse().unwrap_or(0); }
         else if let Some(v) = l.strip_prefix("phone_clip=") { pclip_txt = v.replace("\\n", "\n").replace("\\\\", "\\"); }
         else if let Some(v) = l.strip_prefix("event_seq=") { ev_seq = v.trim().parse().unwrap_or(0); }
@@ -526,11 +721,14 @@ fn pull_local_daemon_state(state: &Arc<Mutex<PhoneState>>) -> bool {
     if let Ok(mut s) = state.lock() {
         if !pin.is_empty() {
             s.pair_pin = pin;
+            s.pair_fp_remote = pair_fp;
             s.pair_until = Some(Instant::now() + Duration::from_secs(10));
         } else {
             s.pair_pin.clear();
+            s.pair_fp_remote.clear();
             s.pair_until = None;
         }
+        s.pending_sas_remote = pending_sas;
         if pclip_seq > s.phone_clip_seq {
             s.phone_clip_seq = pclip_seq;
             s.phone_clip_text = pclip_txt;
@@ -554,17 +752,18 @@ fn pull_local_daemon_state(state: &Arc<Mutex<PhoneState>>) -> bool {
 
 fn forward_cmd_to_local_daemon(cmd: &str) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], WIFI_SYNC_PORT)), Duration::from_millis(800)) else { return false };
-    let req = format!("POST /cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", cmd.len(), cmd);
+    let req = format!("POST /cmd HTTP/1.1\r\nHost: localhost\r\nX-PL-Local-Token: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", local_token(), cmd.len(), cmd);
     stream.write_all(req.as_bytes()).is_ok()
 }
 
 fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_update: &dyn Fn()) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let peer_ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
-    while raw.len() < 65536 {
+    let hdr_deadline = Instant::now() + Duration::from_secs(5);
+    while raw.len() < 65536 && Instant::now() < hdr_deadline {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -579,17 +778,6 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
     let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
-    let max_body = if path.starts_with("/pc_file") || path.starts_with("/photo_full") { 32 * 1024 * 1024 } else { 8 * 1024 * 1024 };
-    let content_len: usize = header_str.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0).min(max_body);
-    let mut body = raw[h_end..].to_vec();
-    while body.len() < content_len {
-        match stream.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => body.extend_from_slice(&chunk[..n]) }
-    }
-
-    let is_local = peer_ip == "127.0.0.1" && header_str.lines().any(|l| {
-        let low = l.to_ascii_lowercase();
-        low.starts_with("host: localhost") || low.starts_with("host: 127.0.0.1")
-    });
     let get_hdr = |name: &str| -> String {
         let needle = format!("{}:", name.to_ascii_lowercase());
         header_str
@@ -604,22 +792,171 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
             })
             .unwrap_or_default()
     };
-    let pair_key = state.lock().ok().map(|s| s.pair_cfg.key).unwrap_or([0u8; 32]);
-    let pair_id = state.lock().ok().map(|s| s.pair_cfg.pc_id.clone()).unwrap_or_default();
+    let (pair_key, pair_id, is_paired) = state
+        .lock()
+        .ok()
+        .map(|s| (s.pair_cfg.key, s.pair_cfg.pc_id.clone(), s.pair_cfg.paired))
+        .unwrap_or_else(|| ([0u8; 32], String::new(), false));
+    let keys = SessionKeys::derive(&pair_key);
 
-    if method == "POST" && path == "/pair" {
-        let given_pin = get_hdr("X-Pair-Pin");
-        let resp_body = if let Ok(mut s) = state.lock() {
-            let open = s.pair_until.is_some_and(|t| Instant::now() < t) && s.pair_attempts < 6 && !s.pair_pin.is_empty();
-            if open && constant_time_eq(&given_pin, &s.pair_pin) {
-                s.pair_cfg.paired = true;
-                s.pair_cfg.save();
-                s.pair_pin.clear();
-                s.pair_until = None;
-                s.pair_attempts = 0;
-                Some(format!("id={}\nkey={}\n", s.pair_cfg.pc_id, hex_encode(&s.pair_cfg.key)))
+    let max_body = if !is_paired && peer_ip != "127.0.0.1" {
+        65536
+    } else if path.starts_with("/pc_file") || path.starts_with("/photo_full") {
+        32 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+    let declared_len: usize = header_str
+        .lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(0);
+    if declared_len > max_body {
+        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let content_len = declared_len;
+    let mut body = raw[h_end..].to_vec();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while body.len() < content_len && Instant::now() < deadline {
+        match stream.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => body.extend_from_slice(&chunk[..n]) }
+    }
+    body.truncate(content_len);
+
+    let host_val = get_hdr("Host").to_ascii_lowercase();
+    let has_origin = !get_hdr("Origin").is_empty();
+    let cross_site = get_hdr("Sec-Fetch-Site").eq_ignore_ascii_case("cross-site");
+    let is_local = peer_ip == "127.0.0.1"
+        && !has_origin
+        && !cross_site
+        && matches!(host_val.as_str(), "localhost" | "127.0.0.1" | "localhost:41717" | "127.0.0.1:41717");
+    let is_local_authed = is_local && constant_time_eq(&get_hdr("X-PL-Local-Token"), local_token());
+
+    if method == "POST" && path == "/pair/init" {
+        let phone_pub_hex = get_hdr("X-Pair-Pub");
+        let mode = get_hdr("X-Pair-Mode").to_ascii_lowercase();
+        let resp_body = if let Some(phone_pub_vec) = hex_decode(&phone_pub_hex) {
+            if phone_pub_vec.len() == 65 && phone_pub_vec[0] == 0x04 {
+                let mut phone_pub = [0u8; 65];
+                phone_pub.copy_from_slice(&phone_pub_vec);
+                if let Ok(mut s) = state.lock() {
+                    let attempts = s.pair_attempts_by_ip.get(&peer_ip).copied().unwrap_or(0);
+                    let open = s.pair_until.is_some_and(|t| Instant::now() < t) && attempts < 6 && s.pair_ecdh.is_some();
+                    if open {
+                        let kp = s.pair_ecdh.clone().unwrap();
+                        if mode == "sas" {
+                            let has_active_sas = s
+                                .pending_sas
+                                .as_ref()
+                                .is_some_and(|ps| ps.created.elapsed() < Duration::from_secs(120));
+                            if has_active_sas {
+                                None
+                            } else if let Some(shared) = kp.agree(&phone_pub) {
+                                if let Some(sas) = compute_sas(&shared, &phone_pub, &kp.pub65) {
+                                    s.pending_sas = Some(PendingSas {
+                                        phone_pub,
+                                        shared,
+                                        sas,
+                                        approved: false,
+                                        created: Instant::now(),
+                                    });
+                                    Some(format!("id={}\npub={}\nmode=sas\n", s.pair_cfg.pc_id, hex_encode(&kp.pub65)))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some(format!("id={}\npub={}\nmode=qr\n", s.pair_cfg.pc_id, hex_encode(&kp.pub65)))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
-                s.pair_attempts = s.pair_attempts.saturating_add(1);
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(txt) = resp_body {
+            on_update();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", txt.len(), txt);
+            let _ = stream.write_all(resp.as_bytes());
+        } else {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 14\r\nConnection: close\r\n\r\nPairing closed");
+        }
+    } else if method == "POST" && path == "/pair/confirm" {
+        let phone_pub_hex = get_hdr("X-Pair-Pub");
+        let phone_conf_hex = get_hdr("X-Pair-Confirm");
+        let resp_body = if let (Some(phone_pub), Some(phone_conf)) = (hex_decode(&phone_pub_hex), hex_decode(&phone_conf_hex)) {
+            if phone_pub.len() == 65 && phone_pub[0] == 0x04 && phone_conf.len() == 32 {
+                if let Ok(mut s) = state.lock() {
+                    let attempts = s.pair_attempts_by_ip.get(&peer_ip).copied().unwrap_or(0);
+                    let open = s.pair_until.is_some_and(|t| Instant::now() < t) && attempts < 6 && !s.pair_pin.is_empty() && s.pair_ecdh.is_some();
+                    let ok_res = if open {
+                        let kp = s.pair_ecdh.as_ref().unwrap();
+                        if let Some(shared) = kp.agree(&phone_pub) {
+                            let mut salt = Vec::with_capacity(s.pair_pin.len() + s.pair_cfg.pc_id.len() + 134);
+                            salt.extend_from_slice(s.pair_pin.as_bytes());
+                            salt.push(b'|');
+                            salt.extend_from_slice(s.pair_cfg.pc_id.as_bytes());
+                            salt.push(b'|');
+                            salt.extend_from_slice(&phone_pub);
+                            salt.push(b'|');
+                            salt.extend_from_slice(&kp.pub65);
+                            if let Some(master_key) = hkdf_sha256_32(&salt, &shared, b"phonelink-master-v2") {
+                                let mut pconf_in = Vec::with_capacity(17 + s.pair_cfg.pc_id.len() + 130);
+                                pconf_in.extend_from_slice(b"phone-confirm-v2:");
+                                pconf_in.extend_from_slice(s.pair_cfg.pc_id.as_bytes());
+                                pconf_in.extend_from_slice(&phone_pub);
+                                pconf_in.extend_from_slice(&kp.pub65);
+                                let valid = hmac_sha256(&master_key, &pconf_in)
+                                    .is_some_and(|exp| constant_time_eq_bytes(&exp, &phone_conf));
+                                if valid {
+                                    let mut cconf_in = Vec::with_capacity(14 + s.pair_cfg.pc_id.len() + 130);
+                                    cconf_in.extend_from_slice(b"pc-confirm-v2:");
+                                    cconf_in.extend_from_slice(s.pair_cfg.pc_id.as_bytes());
+                                    cconf_in.extend_from_slice(&phone_pub);
+                                    cconf_in.extend_from_slice(&kp.pub65);
+                                    hmac_sha256(&master_key, &cconf_in).map(|pc_conf| (master_key, pc_conf))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((master_key, pc_conf)) = ok_res {
+                        s.pair_cfg.key = master_key;
+                        s.pair_cfg.paired = true;
+                        s.pair_cfg.save();
+                        s.pair_pin.clear();
+                        s.pair_ecdh = None;
+                        s.pending_sas = None;
+                        s.pair_until = None;
+                        s.pair_attempts_by_ip.clear();
+                        s.p2c_replay.reset();
+                        s.cam_replay.reset();
+                        Some(format!("confirm={}\n", hex_encode(&pc_conf)))
+                    } else {
+                        if s.pair_attempts_by_ip.len() < 256 || s.pair_attempts_by_ip.contains_key(&peer_ip) {
+                            let e = s.pair_attempts_by_ip.entry(peer_ip.clone()).or_insert(0);
+                            *e = e.saturating_add(1);
+                        }
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
                 None
             }
         } else {
@@ -632,12 +969,102 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         } else {
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\nConnection: close\r\n\r\nInvalid PIN");
         }
+    } else if method == "POST" && path == "/pair/sas_status" {
+        let phone_pub_hex = get_hdr("X-Pair-Pub");
+        let phone_conf_hex = get_hdr("X-Pair-Confirm");
+        enum SasPoll { Waiting, Approved(String), Denied }
+        let outcome = if let (Some(phone_pub), Some(phone_conf)) = (hex_decode(&phone_pub_hex), hex_decode(&phone_conf_hex)) {
+            if phone_pub.len() == 65 && phone_conf.len() == 32 {
+                if let Ok(mut s) = state.lock() {
+                    let check = s.pending_sas.as_ref().and_then(|ps| {
+                        if ps.created.elapsed() < Duration::from_secs(120) && constant_time_eq_bytes(&ps.phone_pub, &phone_pub) {
+                            Some((ps.approved, ps.shared, ps.sas.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                    match check {
+                        Some((false, _, _)) => SasPoll::Waiting,
+                        Some((true, shared, sas)) => {
+                            if let Some(kp) = s.pair_ecdh.as_ref() {
+                                let mut salt = Vec::with_capacity(sas.len() + s.pair_cfg.pc_id.len() + 134);
+                                salt.extend_from_slice(sas.as_bytes());
+                                salt.push(b'|');
+                                salt.extend_from_slice(s.pair_cfg.pc_id.as_bytes());
+                                salt.push(b'|');
+                                salt.extend_from_slice(&phone_pub);
+                                salt.push(b'|');
+                                salt.extend_from_slice(&kp.pub65);
+                                let ok_res = hkdf_sha256_32(&salt, &shared, b"phonelink-master-v2").and_then(|master_key| {
+                                    let mut pconf_in = Vec::with_capacity(17 + s.pair_cfg.pc_id.len() + 130);
+                                    pconf_in.extend_from_slice(b"phone-confirm-v2:");
+                                    pconf_in.extend_from_slice(s.pair_cfg.pc_id.as_bytes());
+                                    pconf_in.extend_from_slice(&phone_pub);
+                                    pconf_in.extend_from_slice(&kp.pub65);
+                                    let valid = hmac_sha256(&master_key, &pconf_in)
+                                        .is_some_and(|exp| constant_time_eq_bytes(&exp, &phone_conf));
+                                    if !valid { return None; }
+                                    let mut cconf_in = Vec::with_capacity(14 + s.pair_cfg.pc_id.len() + 130);
+                                    cconf_in.extend_from_slice(b"pc-confirm-v2:");
+                                    cconf_in.extend_from_slice(s.pair_cfg.pc_id.as_bytes());
+                                    cconf_in.extend_from_slice(&phone_pub);
+                                    cconf_in.extend_from_slice(&kp.pub65);
+                                    hmac_sha256(&master_key, &cconf_in).map(|pc_conf| (master_key, pc_conf))
+                                });
+                                if let Some((master_key, pc_conf)) = ok_res {
+                                    s.pair_cfg.key = master_key;
+                                    s.pair_cfg.paired = true;
+                                    s.pair_cfg.save();
+                                    s.pair_pin.clear();
+                                    s.pair_ecdh = None;
+                                    s.pending_sas = None;
+                                    s.pair_until = None;
+                                    s.pair_attempts_by_ip.clear();
+                                    s.p2c_replay.reset();
+                                    s.cam_replay.reset();
+                                    SasPoll::Approved(format!("confirm={}\n", hex_encode(&pc_conf)))
+                                } else {
+                                    SasPoll::Denied
+                                }
+                            } else {
+                                SasPoll::Denied
+                            }
+                        }
+                        None => SasPoll::Denied,
+                    }
+                } else {
+                    SasPoll::Denied
+                }
+            } else {
+                SasPoll::Denied
+            }
+        } else {
+            SasPoll::Denied
+        };
+        match outcome {
+            SasPoll::Waiting => {
+                let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 7\r\nConnection: close\r\n\r\nwaiting");
+            }
+            SasPoll::Approved(txt) => {
+                on_update();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", txt.len(), txt);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            SasPoll::Denied => {
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\nConnection: close\r\n\r\nDenied");
+            }
+        }
     } else if method == "POST" && path.starts_with("/camera_frame") {
-        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+        let Some((seq, plain)) = (if is_paired { aes_gcm_decrypt_v2(&keys.p2c, "p2c", "/camera_frame", &body) } else { None }) else {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
-        if plain.len() > 100 {
+        let fresh_seq = state.lock().ok().is_some_and(|mut s| s.cam_replay.check_and_record(seq));
+        if !fresh_seq {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if plain.len() > 100 && detect_image_ext(&plain) == Some("jpg") {
             let req_rot = path.split_once("rot=").and_then(|(_, v)| v.parse::<i32>().ok());
             let total_rot = if let Ok(mut s) = state.lock() {
                 if let Some(r) = req_rot { s.camera_auto_rot = r; }
@@ -654,7 +1081,7 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         }
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
     } else if method == "GET" && path == "/camera_latest.jpg" {
-        if !is_local {
+        if !is_local_authed {
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
@@ -666,8 +1093,9 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         } else {
             let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
-    } else if method == "GET" && path == "/camera.mjpeg" {
-        if !is_local {
+    } else if method == "GET" && path.starts_with("/camera.mjpeg") {
+        let q_tok = path.split_once("token=").map(|(_, v)| v.split('&').next().unwrap_or(v)).unwrap_or("");
+        if !is_local || !constant_time_eq(q_tok, local_token()) {
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
@@ -694,22 +1122,33 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
             }
         }
     } else if method == "POST" && path == "/sync" {
-        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+        let Some((seq, plain)) = (if is_paired { aes_gcm_decrypt_v2(&keys.p2c, "p2c", "/sync", &body) } else { None }) else {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
+        if !state.lock().ok().is_some_and(|mut s| s.p2c_replay.check_and_record(seq)) {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        let req_nonce_hex = hex_encode(&body[8..20]);
         parse_sync_payload(&String::from_utf8_lossy(&plain), &peer_ip, state);
         on_update();
         let next_cmd = state.lock().ok().and_then(|mut s| s.pending_cmds.pop_front()).unwrap_or_default();
-        let enc_cmd = aes_gcm_encrypt(&pair_key, next_cmd.as_bytes()).unwrap_or_default();
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-PL-Enc: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", enc_cmd.len());
+        let resp_seq = next_c2p_seq();
+        let resp_aad = format!("c2p|/sync|{req_nonce_hex}|{resp_seq}");
+        let enc_cmd = aes_gcm_encrypt_v2_aad(&keys.c2p, resp_seq, resp_aad.as_bytes(), next_cmd.as_bytes()).unwrap_or_default();
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-PL-Enc: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", enc_cmd.len());
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.write_all(&enc_cmd);
     } else if method == "POST" && path == "/pc_clip" {
-        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+        let Some((seq, plain)) = (if is_paired { aes_gcm_decrypt_v2(&keys.p2c, "p2c", "/pc_clip", &body) } else { None }) else {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
+        if !state.lock().ok().is_some_and(|mut s| s.p2c_replay.check_and_record(seq)) {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
         let txt = String::from_utf8_lossy(&plain).to_string();
         if !txt.is_empty() {
             if let Ok(mut s) = state.lock() {
@@ -724,10 +1163,14 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         }
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
     } else if method == "POST" && path == "/share_url" {
-        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+        let Some((seq, plain)) = (if is_paired { aes_gcm_decrypt_v2(&keys.p2c, "p2c", "/share_url", &body) } else { None }) else {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
+        if !state.lock().ok().is_some_and(|mut s| s.p2c_replay.check_and_record(seq)) {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
         let url = String::from_utf8_lossy(&plain).trim().to_string();
         if open_safe_url(&url) {
             if let Ok(mut s) = state.lock() {
@@ -741,10 +1184,14 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nInvalid URL");
         }
     } else if method == "POST" && path.starts_with("/pc_file") {
-        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+        let Some((seq, plain)) = (if is_paired { aes_gcm_decrypt_v2(&keys.p2c, "p2c", "/pc_file", &body) } else { None }) else {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
+        if !state.lock().ok().is_some_and(|mut s| s.p2c_replay.check_and_record(seq)) {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
         let raw_name = {
             let hdr = get_hdr("X-File-Name");
             if !hdr.is_empty() { percent_decode(&hdr) }
@@ -754,6 +1201,7 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         let safe_name = sanitize_filename(&raw_name);
         let dest = unique_dest_path(&downloads_phonelink_dir(), &safe_name);
         if !plain.is_empty() && std::fs::write(&dest, &plain).is_ok() {
+            write_motw(&dest);
             let saved_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or(&safe_name).to_string();
             if let Ok(mut s) = state.lock() {
                 s.incoming_event_title = "File Received from Phone".into();
@@ -766,13 +1214,21 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
             let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
     } else if method == "POST" && path.starts_with("/photo_full") {
-        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+        let Some((seq, plain)) = (if is_paired { aes_gcm_decrypt_v2(&keys.p2c, "p2c", "/photo_full", &body) } else { None }) else {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
+        if !state.lock().ok().is_some_and(|mut s| s.p2c_replay.check_and_record(seq)) {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        let Some(ext) = detect_image_ext(&plain) else {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\nConnection: close\r\n\r\nInvalid image");
+            return;
+        };
         let raw_name = path.split_once("name=").map(|(_, v)| percent_decode(v)).unwrap_or_else(|| "photo.jpg".into());
-        let safe_name = sanitize_filename(&raw_name);
-        if !plain.is_empty() && std::fs::write(full_photos_dir().join(&safe_name), &plain).is_ok() {
+        let safe_name = safe_image_filename(&raw_name, ext);
+        if std::fs::write(full_photos_dir().join(&safe_name), &plain).is_ok() {
             if let Ok(mut s) = state.lock() {
                 s.full_photo_seq = s.full_photo_seq.wrapping_add(1);
             }
@@ -780,33 +1236,66 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         }
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
     } else if method == "POST" && path.starts_with("/photo") {
-        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+        let Some((seq, plain)) = (if is_paired { aes_gcm_decrypt_v2(&keys.p2c, "p2c", "/photo", &body) } else { None }) else {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
+        if !state.lock().ok().is_some_and(|mut s| s.p2c_replay.check_and_record(seq)) {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        let Some(ext) = detect_image_ext(&plain) else {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\nConnection: close\r\n\r\nInvalid image");
+            return;
+        };
         let raw_name = path.split_once("name=").map(|(_, v)| percent_decode(v)).unwrap_or_else(|| "photo.jpg".into());
-        let safe_name = sanitize_filename(&raw_name);
-        if !plain.is_empty() && !safe_name.is_empty() && std::fs::write(photos_dir().join(&safe_name), &plain).is_ok() {
+        let safe_name = safe_image_filename(&raw_name, ext);
+        if std::fs::write(photos_dir().join(&safe_name), &plain).is_ok() {
             if let Ok(mut s) = state.lock() { s.photos = scan_cached_photos(); }
             on_update();
         }
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
     } else if method == "GET" && path == "/state" {
-        if !is_local {
+        if !is_local_authed {
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
         let snap = state.lock().ok().map(|s| s.serialize_snapshot()).unwrap_or_default();
         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", snap.len(), snap);
         let _ = stream.write_all(resp.as_bytes());
-    } else if method == "POST" && path == "/cmd" && is_local {
+    } else if method == "POST" && path == "/cmd" && is_local_authed {
         let cmd = String::from_utf8_lossy(&body).trim().to_string();
         if !cmd.is_empty() {
             if let Ok(mut s) = state.lock() {
                 if cmd == "pair:open" {
                     s.pair_pin = generate_pin();
+                    s.pair_ecdh = EcdhKeyPair::generate();
+                    s.pending_sas = None;
                     s.pair_until = Some(Instant::now() + Duration::from_secs(180));
-                    s.pair_attempts = 0;
+                    s.pair_attempts_by_ip.clear();
+                    on_update();
+                } else if let Some(expected_sas) = cmd.strip_prefix("pair:approve_sas:") {
+                    if let Some(ref mut ps) = s.pending_sas {
+                        if ps.created.elapsed() < Duration::from_secs(120) && constant_time_eq(&ps.sas, expected_sas.trim()) {
+                            ps.approved = true;
+                            on_update();
+                        }
+                    }
+                } else if cmd == "pair:deny_sas" {
+                    s.pending_sas = None;
+                    on_update();
+                } else if cmd == "pair:unpair" {
+                    s.pair_cfg.unpair_and_rotate();
+                    s.pair_pin = generate_pin();
+                    s.pair_ecdh = EcdhKeyPair::generate();
+                    s.pending_sas = None;
+                    s.pair_until = Some(Instant::now() + Duration::from_secs(180));
+                    s.pair_attempts_by_ip.clear();
+                    s.p2c_replay.reset();
+                    s.cam_replay.reset();
+                    s.transport = Transport::None;
+                    s.wifi_last_seen = None;
+                    s.status_line = "Unpaired — key rotated".into();
                     on_update();
                 } else if let Some(fpath) = cmd.strip_prefix("localfile:") {
                     let p = PathBuf::from(fpath);
@@ -829,14 +1318,24 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         }
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
     } else if method == "GET" && path == "/file" {
-        if !constant_time_eq(&get_hdr("X-PL-Id"), &pair_id) {
+        let ts_str = get_hdr("X-PL-Ts");
+        let auth_hex = get_hdr("X-PL-Auth");
+        let ts_val: u64 = ts_str.parse().unwrap_or(0);
+        let now = unix_now_secs();
+        let ts_fresh = ts_val > 0 && now.abs_diff(ts_val) <= 60;
+        let auth_ok = is_paired && ts_fresh && hex_decode(&auth_hex).is_some_and(|given| {
+            let msg = format!("GET /file:{pair_id}:{ts_val}");
+            hmac_sha256(&keys.p2c, msg.as_bytes()).is_some_and(|exp| constant_time_eq_bytes(&exp, &given))
+        });
+        if !auth_ok {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
-        if let Some(pf) = state.lock().ok().and_then(|s| s.pending_file.clone()) {
+        if let Some(pf) = state.lock().ok().and_then(|mut s| s.pending_file.take()) {
             if let Ok(bytes) = std::fs::read(&pf.path) {
-                if let Some(enc) = aes_gcm_encrypt(&pair_key, &bytes) {
-                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-PL-Enc: 1\r\nX-File-Name: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", pf.name, enc.len());
+                if let Some(enc) = aes_gcm_encrypt_v2(&keys.c2p, next_c2p_seq(), "c2p", "/file", &bytes) {
+                    let safe_hdr_name = sanitize_filename(&pf.name);
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-PL-Enc: 2\r\nX-File-Name: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", safe_hdr_name, enc.len());
                     let _ = stream.write_all(hdr.as_bytes());
                     let _ = stream.write_all(&enc);
                     return;
@@ -905,15 +1404,16 @@ fn parse_sync_payload(text: &str, peer_ip: &str, state: &Arc<Mutex<PhoneState>>)
                 });
             }
         } else if let Some(v) = line.strip_prefix("sms=") {
-            let p: Vec<&str> = v.splitn(5, '\t').collect();
+            let p: Vec<&str> = v.splitn(6, '\t').collect();
             if p.len() >= 4 {
                 let address = p[0].trim().to_string();
                 let sender = if p[1].trim().is_empty() { address.clone() } else { p[1].trim().to_string() };
                 let is_me = p[2].trim() == "1";
                 let body = p[3].trim().to_string();
                 let time_str = if p.len() >= 5 { p[4].trim().to_string() } else { String::new() };
+                let date_sec = if p.len() >= 6 { p[5].trim().parse().unwrap_or(0) } else { 0 };
                 if !address.is_empty() && !body.is_empty() {
-                    messages.push(MessageItem { address, sender, body, is_me, time_str });
+                    messages.push(MessageItem { address, sender, body, is_me, time_str, date_sec });
                 }
             }
         } else if let Some(v) = line.strip_prefix("call=") {
@@ -1043,7 +1543,7 @@ pub fn action_send_sms(state: &Arc<Mutex<PhoneState>>, number: &str, body: &str)
     if queue_wifi_cmd(state, format!("sms:{num}\t{msg}")) {
         if let Ok(mut s) = state.lock() {
             let sender = s.messages.iter().find(|m| norm_addr(&m.address) == norm_addr(num)).map(|m| m.sender.clone()).unwrap_or_else(|| num.into());
-            s.messages.insert(0, MessageItem { address: num.into(), sender, body: msg, is_me: true, time_str: "Now".into() });
+            s.messages.insert(0, MessageItem { address: num.into(), sender, body: msg, is_me: true, time_str: "Now".into(), date_sec: unix_now_secs() });
         }
         return format!("Sent SMS to {num}");
     }
@@ -1153,7 +1653,18 @@ pub fn action_screenshot(state: &Arc<Mutex<PhoneState>>) -> String {
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let dest = pics.join(format!("PhoneLink_{ts}.png"));
     if std::fs::write(&dest, &out.stdout).is_ok() {
-        let _ = Command::new("cmd").args(["/C", "start", "", &dest.to_string_lossy()]).creation_flags(CREATE_NO_WINDOW).spawn();
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = dest.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
         return format!("Saved {}", dest.file_name().unwrap_or_default().to_string_lossy());
     }
     "Could not write screenshot".into()
@@ -1169,20 +1680,75 @@ pub fn action_start_pairing(state: &Arc<Mutex<PhoneState>>) -> String {
     if is_owner {
         if let Ok(mut s) = state.lock() {
             s.pair_pin = generate_pin();
+            s.pair_ecdh = EcdhKeyPair::generate();
+            s.pending_sas = None;
             s.pair_until = Some(Instant::now() + Duration::from_secs(180));
-            s.pair_attempts = 0;
-            return format!("Pairing PIN: {} (enter on phone)", s.pair_pin);
+            s.pair_attempts_by_ip.clear();
+            return "Pairing open — scan QR or tap Pair on phone".into();
         }
     } else if forward_cmd_to_local_daemon("pair:open") {
         let _ = pull_local_daemon_state(state);
-        if let Ok(s) = state.lock() {
-            if let Some(pin) = s.active_pair_pin() {
-                return format!("Pairing PIN: {pin} (enter on phone)");
-            }
-        }
-        return "Opened pairing window — check PIN".into();
+        return "Pairing open — scan QR or tap Pair on phone".into();
     }
     "Could not open pairing window".into()
+}
+
+pub fn action_approve_sas(state: &Arc<Mutex<PhoneState>>, expected_sas: &str) -> String {
+    let sas = expected_sas.trim();
+    if sas.len() != 6 { return "No pending pairing code".into(); }
+    let is_owner = state.lock().ok().map(|s| s.is_server_owner).unwrap_or(false);
+    if is_owner {
+        if let Ok(mut s) = state.lock() {
+            if let Some(ref mut ps) = s.pending_sas {
+                if ps.created.elapsed() < Duration::from_secs(120) && constant_time_eq(&ps.sas, sas) {
+                    ps.approved = true;
+                    return "Approved phone pairing!".into();
+                }
+            }
+        }
+    } else if forward_cmd_to_local_daemon(&format!("pair:approve_sas:{sas}")) {
+        if let Ok(mut s) = state.lock() { s.pending_sas_remote.clear(); }
+        return "Approved phone pairing!".into();
+    }
+    "No matching pending pairing request".into()
+}
+
+pub fn action_deny_sas(state: &Arc<Mutex<PhoneState>>) -> String {
+    let is_owner = state.lock().ok().map(|s| s.is_server_owner).unwrap_or(false);
+    if is_owner {
+        if let Ok(mut s) = state.lock() {
+            s.pending_sas = None;
+            return "Denied pairing request".into();
+        }
+    } else if forward_cmd_to_local_daemon("pair:deny_sas") {
+        if let Ok(mut s) = state.lock() { s.pending_sas_remote.clear(); }
+        return "Denied pairing request".into();
+    }
+    "No pending pairing request".into()
+}
+
+pub fn action_unpair_phone(state: &Arc<Mutex<PhoneState>>) -> String {
+    let is_owner = state.lock().ok().map(|s| s.is_server_owner).unwrap_or(false);
+    if is_owner {
+        if let Ok(mut s) = state.lock() {
+            s.pair_cfg.unpair_and_rotate();
+            s.pair_pin = generate_pin();
+            s.pair_ecdh = EcdhKeyPair::generate();
+            s.pending_sas = None;
+            s.pair_until = Some(Instant::now() + Duration::from_secs(180));
+            s.pair_attempts_by_ip.clear();
+            s.p2c_replay.reset();
+            s.cam_replay.reset();
+            s.transport = Transport::None;
+            s.wifi_last_seen = None;
+            s.status_line = "Unpaired — key rotated".into();
+            return "Key rotated! Scan new QR to pair".into();
+        }
+    } else if forward_cmd_to_local_daemon("pair:unpair") {
+        let _ = pull_local_daemon_state(state);
+        return "Unpaired & rotated encryption key".into();
+    }
+    "Could not unpair".into()
 }
 
 pub fn action_send_clipboard(state: &Arc<Mutex<PhoneState>>, text: &str) -> String {
@@ -1195,7 +1761,8 @@ pub fn action_send_clipboard(state: &Arc<Mutex<PhoneState>>, text: &str) -> Stri
 pub fn pull_local_camera_frame(state: &Arc<Mutex<PhoneState>>) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], WIFI_SYNC_PORT)), Duration::from_millis(300)) else { return false };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
-    if stream.write_all(b"GET /camera_latest.jpg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_err() { return false; }
+    let req = format!("GET /camera_latest.jpg HTTP/1.1\r\nHost: localhost\r\nX-PL-Local-Token: {}\r\nConnection: close\r\n\r\n", local_token());
+    if stream.write_all(req.as_bytes()).is_err() { return false; }
     let mut buf = Vec::new();
     let _ = stream.read_to_end(&mut buf);
     let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
@@ -1264,7 +1831,18 @@ pub fn action_camera_snapshot(state: &Arc<Mutex<PhoneState>>) -> String {
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let dest = pics.join(format!("PhoneLink_Cam_{ts}.jpg"));
     if std::fs::write(&dest, &jpg).is_ok() {
-        let _ = Command::new("cmd").args(["/C", "start", "", &dest.to_string_lossy()]).creation_flags(CREATE_NO_WINDOW).spawn();
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = dest.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
         return format!("Saved {}", dest.file_name().unwrap_or_default().to_string_lossy());
     }
     "Failed to save snapshot".into()
@@ -1284,6 +1862,7 @@ pub fn action_save_photo_to_pc(name: &str, thumb_path: &str) -> String {
     let safe_name = sanitize_filename(name);
     let dest = unique_dest_path(&downloads_phonelink_dir(), &safe_name);
     if std::fs::copy(&src, &dest).is_ok() {
+        write_motw(&dest);
         let saved = dest.file_name().and_then(|n| n.to_str()).unwrap_or(&safe_name);
         return format!("Saved {saved} to Downloads\\PhoneLink");
     }

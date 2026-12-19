@@ -5,7 +5,8 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
 
 use crate::camera::{apply_rotation, is_vcam_registered, load_image_from_jpeg_bytes};
-use crate::phone::{full_photo_path, norm_addr, ContactItem, PhoneState};
+use crate::phone::{full_photo_path, local_lan_ipv4, norm_addr, ContactItem, PhoneState};
+use crate::qr::encode_qr_v5_l;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AppSettings {
@@ -16,6 +17,7 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     pub windows_notifs: bool,
     pub auto_clipboard: bool,
+    pub hide_old_unnamed: bool,
 }
 
 impl Default for AppSettings {
@@ -28,6 +30,7 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             windows_notifs: true,
             auto_clipboard: true,
+            hide_old_unnamed: false,
         }
     }
 }
@@ -56,6 +59,7 @@ impl AppSettings {
                         "minimize_to_tray" => s.minimize_to_tray = on,
                         "windows_notifs" => s.windows_notifs = on,
                         "auto_clipboard" => s.auto_clipboard = on,
+                        "hide_old_unnamed" => s.hide_old_unnamed = on,
                         _ => {}
                     }
                 }
@@ -66,7 +70,7 @@ impl AppSettings {
 
     pub fn save(&self) {
         let txt = format!(
-            "start_menu_pane={}\nquick_settings_pane={}\nfollow_winrust_theme={}\nrun_at_startup={}\nminimize_to_tray={}\nwindows_notifs={}\nauto_clipboard={}\n",
+            "start_menu_pane={}\nquick_settings_pane={}\nfollow_winrust_theme={}\nrun_at_startup={}\nminimize_to_tray={}\nwindows_notifs={}\nauto_clipboard={}\nhide_old_unnamed={}\n",
             if self.start_menu_pane { 1 } else { 0 },
             if self.quick_settings_pane { 1 } else { 0 },
             if self.follow_winrust_theme { 1 } else { 0 },
@@ -74,8 +78,101 @@ impl AppSettings {
             if self.minimize_to_tray { 1 } else { 0 },
             if self.windows_notifs { 1 } else { 0 },
             if self.auto_clipboard { 1 } else { 0 },
+            if self.hide_old_unnamed { 1 } else { 0 },
         );
         let _ = std::fs::write(Self::path(), txt);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MsgCategory {
+    All,
+    Personal,
+    Codes,
+    Promo,
+}
+
+impl MsgCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            MsgCategory::All => "All",
+            MsgCategory::Personal => "Personal",
+            MsgCategory::Codes => "Codes",
+            MsgCategory::Promo => "Promo",
+        }
+    }
+}
+
+/// Extracts a 4-8 digit security/2FA/OTP code from a message if OTP context is present.
+pub fn extract_otp_code(text: &str) -> Option<String> {
+    let low = text.to_ascii_lowercase();
+    let has_otp_hint = [
+        "code", "otp", "pin", "verify", "verification", "passcode", "security",
+        "login", "log in", "sign in", "sign-in", "2fa", "auth", "one-time",
+        "one time", "confirm", "g-", "token", "mfa",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if !has_otp_hint {
+        return None;
+    }
+
+    for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, ':' | '.' | ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '!' | '?')) {
+        let tok = raw_tok.trim();
+        if tok.is_empty() || tok.starts_with('$') || tok.starts_with('+') {
+            continue;
+        }
+        // Handle Google-style "G-123456"
+        if let Some(rest) = tok.strip_prefix("G-").or_else(|| tok.strip_prefix("g-")) {
+            if (4..=8).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(rest.to_string());
+            }
+        }
+        // Handle hyphenated "123-456"
+        if let Some((a, b)) = tok.split_once('-') {
+            if a.len() == 3 && b.len() == 3 && a.bytes().all(|x| x.is_ascii_digit()) && b.bytes().all(|x| x.is_ascii_digit()) {
+                return Some(format!("{a}{b}"));
+            }
+        }
+        // Standalone 4-8 digit code (skip obvious years 2020-2035)
+        if (4..=8).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit()) {
+            if tok.len() == 4 {
+                if let std::result::Result::Ok(yr) = tok.parse::<u32>() {
+                    if (2020..=2035).contains(&yr) {
+                        continue;
+                    }
+                }
+            }
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+pub fn classify_thread(addr: &str, sender: &str, body: &str) -> MsgCategory {
+    if extract_otp_code(body).is_some() {
+        return MsgCategory::Codes;
+    }
+    let digits: String = addr.chars().filter(|c| c.is_ascii_digit()).collect();
+    let is_shortcode = !digits.is_empty() && digits.len() <= 6;
+    let is_alphanum_sender = digits.len() < 7 && addr.chars().any(|c| c.is_ascii_alphabetic());
+    let has_contact_name = !sender.is_empty() && sender != addr;
+
+    let low = body.to_ascii_lowercase();
+    let has_promo_marker = [
+        "reply stop", "text stop", "stop to opt", "opt out", "opt-out", "unsubscribe",
+        "msg&data", "msg & data", "data rates may apply", "% off", "promo", "offer expires",
+        "use code", "do not reply", "noreply", "no-reply", "auto-pay", "autopay",
+        "your order", "has shipped", "out for delivery", "delivered", "appointment reminder",
+        "reply y to", "reply c to", "confirm your appointment",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+
+    if has_promo_marker || ((is_shortcode || is_alphanum_sender) && !has_contact_name) {
+        MsgCategory::Promo
+    } else {
+        MsgCategory::Personal
     }
 }
 
@@ -127,14 +224,17 @@ pub enum ControlId {
     NotifRow(usize),
     NotifPinBtn,
     NotifDismissBtn,
+    NotifCopyCodeBtn,
     NotifReplyInput,
     NotifReplySendBtn,
+    MsgCat(MsgCategory),
     SmsNewBtn,
     SmsRow(usize),
     SmsToInput,
     SmsBodyInput,
     SmsAttachBtn,
     SmsSendBtn,
+    SmsCopyCodeBtn,
     HeaderCallBtn,
     CallRow(usize),
     CallDialpadToggle,
@@ -160,6 +260,9 @@ pub enum ControlId {
     CamSnapshot,
     CamCopyUrl,
     PairPhone,
+    UnpairPhone,
+    ApproveSas,
+    DenySas,
     // Settings toggles
     ToggleStartPane,
     ToggleQuickPane,
@@ -168,6 +271,7 @@ pub enum ControlId {
     ToggleMinimizeToTray,
     ToggleWindowsNotifs,
     ToggleAutoClipboard,
+    ToggleHideOldUnnamed,
     // Side-pane specific
     OpenFullApp,
     Refresh,
@@ -336,6 +440,7 @@ pub struct UiState {
     pub settings: AppSettings,
     pub winrust_theme: WinRustTheme,
     pub active_tab: AppTab,
+    pub msg_category: MsgCategory,
     pub hover_id: Option<ControlId>,
     pub focus: FocusField,
     pub search_query: String,
@@ -370,6 +475,7 @@ impl UiState {
             settings: AppSettings::load(),
             winrust_theme: WinRustTheme::load(),
             active_tab: AppTab::Messages,
+            msg_category: MsgCategory::All,
             hover_id: None,
             focus: FocusField::None,
             search_query: String::new(),
@@ -411,16 +517,61 @@ impl UiState {
     pub fn filtered_threads(&self, phone: &PhoneState) -> Vec<(String, String, String, String)> {
         let q = self.search_query.trim().to_lowercase();
         let all = phone.sms_threads();
-        if q.is_empty() || self.active_tab != AppTab::Messages {
-            return all;
-        }
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cutoff = now_sec.saturating_sub(30 * 86400);
         all.into_iter()
             .filter(|(addr, sender, body, _)| {
+                if self.settings.hide_old_unnamed && sender == addr {
+                    let latest_ts = phone
+                        .messages
+                        .iter()
+                        .find(|m| norm_addr(&m.address) == norm_addr(addr))
+                        .map(|m| m.date_sec)
+                        .unwrap_or(0);
+                    if latest_ts > 0 && latest_ts < cutoff {
+                        return false;
+                    }
+                }
+                let cat_ok = match self.msg_category {
+                    MsgCategory::All => true,
+                    want => classify_thread(addr, sender, body) == want,
+                };
+                if !cat_ok {
+                    return false;
+                }
+                if q.is_empty() || self.active_tab != AppTab::Messages {
+                    return true;
+                }
                 addr.to_lowercase().contains(&q)
                     || sender.to_lowercase().contains(&q)
                     || body.to_lowercase().contains(&q)
             })
             .collect()
+    }
+
+    pub fn active_thread_otp(&self, phone: &PhoneState) -> Option<String> {
+        if self.selected_thread.is_empty() {
+            return None;
+        }
+        let conv = phone.conversation_for(&self.selected_thread);
+        for m in conv.iter().rev().take(4) {
+            if let Some(code) = extract_otp_code(&m.body) {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    pub fn active_notif_otp(&self, phone: &PhoneState) -> Option<String> {
+        let n = phone
+            .notifications
+            .iter()
+            .find(|x| x.key == self.selected_notif_key)
+            .or_else(|| phone.notifications.first())?;
+        extract_otp_code(&n.body).or_else(|| extract_otp_code(&n.title))
     }
 
     pub fn filtered_contacts<'a>(&self, phone: &'a PhoneState) -> Vec<&'a ContactItem> {
@@ -540,7 +691,10 @@ impl UiState {
                     }
                     ny += 72.0;
                 }
-                // Right detail top-right Pin & Dismiss buttons
+                // Right detail top-right Pin, Dismiss & optional Copy Code buttons
+                if self.active_notif_otp(phone).is_some() {
+                    hits.push(HitRect { id: ControlId::NotifCopyCodeBtn, x: w - 216.0, y: 14.0, w: 122.0, h: 30.0 });
+                }
                 hits.push(HitRect { id: ControlId::NotifPinBtn, x: w - 84.0, y: 14.0, w: 30.0, h: 30.0 });
                 hits.push(HitRect { id: ControlId::NotifDismissBtn, x: w - 46.0, y: 14.0, w: 30.0, h: 30.0 });
                 // Bottom Reply pill
@@ -548,10 +702,23 @@ impl UiState {
                 hits.push(HitRect { id: ControlId::NotifReplySendBtn, x: w - 46.0, y: h - 48.0, w: 30.0, h: 30.0 });
             }
             AppTab::Messages => {
+                // 4 Category Filter Pills (All / Personal / Codes / Promo)
+                let cats = [MsgCategory::All, MsgCategory::Personal, MsgCategory::Codes, MsgCategory::Promo];
+                let gap = 4.0;
+                let pw = (LIST_W - 20.0 - gap * 3.0) / 4.0;
+                for (ci, cat) in cats.iter().enumerate() {
+                    hits.push(HitRect {
+                        id: ControlId::MsgCat(*cat),
+                        x: SIDE_W + 10.0 + ci as f32 * (pw + gap),
+                        y: 44.0,
+                        w: pw,
+                        h: 24.0,
+                    });
+                }
                 let threads = self.filtered_threads(phone);
-                let mut ry = 54.0 - self.list_scroll;
+                let mut ry = 76.0 - self.list_scroll;
                 for (i, _) in threads.iter().enumerate() {
-                    if ry + 62.0 > 46.0 && ry < h - 8.0 {
+                    if ry + 62.0 > 70.0 && ry < h - 8.0 {
                         hits.push(HitRect { id: ControlId::SmsRow(i), x: SIDE_W + 8.0, y: ry, w: LIST_W - 16.0, h: 60.0 });
                     }
                     ry += 64.0;
@@ -560,6 +727,9 @@ impl UiState {
                 let sw = 200.0f32.min(detail_w * 0.45);
                 hits.push(HitRect { id: ControlId::SmsNewBtn, x: w - sw - 54.0, y: 12.0, w: 30.0, h: 30.0 });
                 hits.push(HitRect { id: ControlId::SearchInput, x: w - sw - 16.0, y: 12.0, w: sw, h: 30.0 });
+                if self.active_thread_otp(phone).is_some() {
+                    hits.push(HitRect { id: ControlId::SmsCopyCodeBtn, x: w - 182.0, y: 61.0, w: 124.0, h: 30.0 });
+                }
                 // Contact header: either "To:" input or Call button
                 if self.selected_thread.is_empty() {
                     hits.push(HitRect { id: ControlId::SmsToInput, x: detail_x + 52.0, y: 60.0, w: detail_w - 76.0, h: 30.0 });
@@ -662,11 +832,17 @@ impl UiState {
                 hits.push(HitRect { id: ControlId::ToggleMinimizeToTray, x: sx, y: 74.0 - sc, w: sw, h: 56.0 });
                 hits.push(HitRect { id: ControlId::ToggleWindowsNotifs, x: sx, y: 138.0 - sc, w: sw, h: 56.0 });
                 hits.push(HitRect { id: ControlId::ToggleAutoClipboard, x: sx, y: 202.0 - sc, w: sw, h: 56.0 });
-                hits.push(HitRect { id: ControlId::ToggleRunAtStartup, x: sx, y: 292.0 - sc, w: sw, h: 56.0 });
-                hits.push(HitRect { id: ControlId::ToggleStartPane, x: sx, y: 356.0 - sc, w: sw, h: 56.0 });
-                hits.push(HitRect { id: ControlId::ToggleQuickPane, x: sx, y: 420.0 - sc, w: sw, h: 56.0 });
-                hits.push(HitRect { id: ControlId::ToggleWinRustTheme, x: sx, y: 484.0 - sc, w: sw, h: 56.0 });
-                hits.push(HitRect { id: ControlId::PairPhone, x: sx + 16.0, y: 632.0 - sc, w: 210.0, h: 34.0 });
+                hits.push(HitRect { id: ControlId::ToggleHideOldUnnamed, x: sx, y: 266.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleRunAtStartup, x: sx, y: 356.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleStartPane, x: sx, y: 420.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleQuickPane, x: sx, y: 484.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleWinRustTheme, x: sx, y: 548.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::PairPhone, x: sx + 16.0, y: 696.0 - sc, w: 210.0, h: 34.0 });
+                hits.push(HitRect { id: ControlId::UnpairPhone, x: sx + 238.0, y: 696.0 - sc, w: 164.0, h: 34.0 });
+                if phone.active_pending_sas().is_some() {
+                    hits.push(HitRect { id: ControlId::ApproveSas, x: sx + 16.0, y: 742.0 - sc, w: 120.0, h: 32.0 });
+                    hits.push(HitRect { id: ControlId::DenySas, x: sx + 146.0, y: 742.0 - sc, w: 96.0, h: 32.0 });
+                }
             }
         }
 
@@ -1191,6 +1367,12 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         // Right detail view for selected notification
                         if let Some(n) = phone.notifications.iter().find(|x| x.key == ui.selected_notif_key).or_else(|| phone.notifications.first()) {
                             let pinned = phone.is_pinned(&n.key);
+                            if let Some(code) = ui.active_notif_otp(phone) {
+                                if let Some(r) = hits.iter().find(|h| h.id == ControlId::NotifCopyCodeBtn) {
+                                    fill_round_rect(g, if ui.hover_id == Some(ControlId::NotifCopyCodeBtn) { accent } else { green }, r.x, r.y, r.w, r.h, 15.0);
+                                    draw_text(g, &format!("Copy {code}"), 11.5, true, white, r.x, r.y, r.w, r.h, true);
+                                }
+                            }
                             for (id, glyph, act) in [(ControlId::NotifPinBtn, "\u{E718}", pinned), (ControlId::NotifDismissBtn, "\u{E711}", false)] {
                                 if let Some(r) = hits.iter().find(|h| h.id == id) {
                                     fill_round_rect(g, if act { accent } else if ui.hover_id == Some(id) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 15.0);
@@ -1222,14 +1404,29 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         }
                     }
                     AppTab::Messages => {
-                        draw_text(g, "Messages", 15.0, true, white, SIDE_W + 14.0, 14.0, 180.0, 26.0, false);
+                        draw_text(g, "Messages", 15.0, true, white, SIDE_W + 14.0, 12.0, 180.0, 26.0, false);
+                        // Category Filter Pills
+                        for r in hits.iter() {
+                            if let ControlId::MsgCat(cat) = r.id {
+                                let act = ui.msg_category == cat;
+                                let bg = if act { accent } else if ui.hover_id == Some(r.id) { sel_bg } else { card_bg };
+                                fill_round_rect(g, bg, r.x, r.y, r.w, r.h, 12.0);
+                                draw_text(g, cat.label(), 10.5, act, if act { white } else { muted }, r.x, r.y, r.w, r.h, true);
+                            }
+                        }
                         let threads = ui.filtered_threads(phone);
                         if ui.selected_thread.is_empty() && ui.focus != FocusField::SmsTo {
                             if let Some((a, _, _, _)) = threads.first() { ui.selected_thread = a.clone(); }
                         }
                         if threads.is_empty() {
-                            draw_text(g, "Syncing SMS threads over Wi-Fi...", 12.5, false, dim, SIDE_W + 14.0, 68.0, LIST_W - 28.0, 24.0, false);
+                            let empty_msg = if phone.messages.is_empty() {
+                                "Syncing SMS/RCS threads over Wi-Fi..."
+                            } else {
+                                "No messages in this category"
+                            };
+                            draw_text(g, empty_msg, 12.5, false, dim, SIDE_W + 14.0, 88.0, LIST_W - 28.0, 24.0, false);
                         } else {
+                            GdipSetClipRect(g, SIDE_W, 72.0, LIST_W, (h - 72.0).max(1.0), CombineModeReplace);
                             for r in hits.iter() {
                                 if let ControlId::SmsRow(i) = r.id {
                                     if let Some((addr, sender, body, tstr)) = threads.get(i) {
@@ -1239,12 +1436,18 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                                         else if hov { fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 10.0); }
                                         let disp = if sender == addr { format_phone(addr) } else { sender.clone() };
                                         draw_avatar(g, r.x + 26.0, r.y + r.h * 0.5, 18.0, &disp);
-                                        draw_text(g, &disp, 13.0, true, white, r.x + 52.0, r.y + 8.0, r.w - 110.0, 18.0, false);
+                                        let has_code = extract_otp_code(body).is_some();
+                                        draw_text(g, &disp, 13.0, true, white, r.x + 52.0, r.y + 8.0, r.w - if has_code { 142.0 } else { 110.0 }, 18.0, false);
+                                        if has_code {
+                                            fill_round_rect(g, argb(220, 22, 163, 74), r.x + r.w - 92.0, r.y + 8.0, 32.0, 16.0, 8.0);
+                                            draw_text(g, "2FA", 9.5, true, white, r.x + r.w - 92.0, r.y + 8.0, 32.0, 16.0, true);
+                                        }
                                         draw_text_right(g, tstr, 10.5, false, dim, r.x + r.w - 58.0, r.y + 8.0, 50.0, 18.0);
                                         draw_text(g, body, 11.5, false, muted, r.x + 52.0, r.y + 28.0, r.w - 62.0, 24.0, false);
                                     }
                                 }
                             }
+                            GdipResetClip(g);
                         }
 
                         // Right top bar: Compose + Search pill
@@ -1279,6 +1482,12 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                             draw_avatar(g, detail_x + 34.0, 76.0, 16.0, &disp);
                             draw_text(g, &disp, 13.5, true, white, detail_x + 58.0, 58.0, detail_w - 120.0, 19.0, false);
                             draw_text(g, &format_phone(&ui.selected_thread), 11.0, false, muted, detail_x + 58.0, 77.0, detail_w - 120.0, 16.0, false);
+                            if let Some(code) = ui.active_thread_otp(phone) {
+                                if let Some(r) = hits.iter().find(|h| h.id == ControlId::SmsCopyCodeBtn) {
+                                    fill_round_rect(g, if ui.hover_id == Some(ControlId::SmsCopyCodeBtn) { accent } else { green }, r.x, r.y, r.w, r.h, 15.0);
+                                    draw_text(g, &format!("Copy {code}"), 11.5, true, white, r.x, r.y, r.w, r.h, true);
+                                }
+                            }
                             if let Some(r) = hits.iter().find(|h| h.id == ControlId::HeaderCallBtn) {
                                 fill_round_rect(g, if ui.hover_id == Some(ControlId::HeaderCallBtn) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 16.0);
                                 draw_text(g, "☎", 14.0, false, white, r.x, r.y, r.w, r.h, true);
@@ -1286,23 +1495,41 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         }
                         fill_rect(g, border, detail_x, 102.0, detail_w, 1.0);
 
-                        // Chat bubbles (iMessage style: gray left #2C2C2E, blue right #0A84FF)
+                        // Chat bubbles (iMessage style: gray left #2C2C2E, blue right #0A84FF) — clipped with soft top/bottom edge fades
                         if !ui.selected_thread.is_empty() {
                             let conv = phone.conversation_for(&ui.selected_thread);
-                            let mut by = h - 66.0 + ui.chat_scroll;
+                            let clip_top = 103.0_f32;
+                            let clip_bot = (h - 58.0).max(clip_top + 1.0);
+                            GdipSetClipRect(g, detail_x, clip_top, detail_w, clip_bot - clip_top, CombineModeReplace);
+                            let mut by = clip_bot - 10.0 + ui.chat_scroll;
                             let max_bw = (detail_w * 0.66).clamp(180.0, 440.0);
                             for m in conv.iter().rev() {
                                 let cpl = ((max_bw - 26.0) / 7.1).max(16.0) as usize;
                                 let lines = ((m.body.chars().count() + cpl - 1) / cpl).clamp(1, 6);
                                 let bh = 16.0 + lines as f32 * 18.0;
                                 by -= bh + 8.0;
-                                if by + bh < 106.0 { break; }
-                                if by > h - 60.0 { continue; }
+                                if by + bh < clip_top - 4.0 { break; }
+                                if by > clip_bot + 4.0 { continue; }
                                 let bw = ((m.body.chars().count() as f32 * 7.2 + 28.0).min(max_bw)).max(64.0);
                                 let bx = if m.is_me { w - 20.0 - bw } else { detail_x + 20.0 };
                                 fill_round_rect(g, if m.is_me { accent } else { argb(255, 44, 44, 46) }, bx, by, bw, bh, 15.0);
                                 draw_text_wrap(g, &m.body, 12.5, false, white, bx + 12.0, by + 7.0, bw - 24.0, bh - 12.0);
                             }
+                            // Soft 18px fade at top & bottom edges so messages glide in smoothly
+                            let bg_r = ((detail_bg >> 16) & 0xFF) as u8;
+                            let bg_g = ((detail_bg >> 8) & 0xFF) as u8;
+                            let bg_b = (detail_bg & 0xFF) as u8;
+                            for step in 0..6 {
+                                let a = (220 - step * 36).max(0) as u8;
+                                let col = argb(a, bg_r, bg_g, bg_b);
+                                let sy = step as f32 * 3.0;
+                                fill_rect(g, col, detail_x, clip_top + sy, detail_w, 3.2);
+                                fill_rect(g, col, detail_x, clip_bot - 3.0 - sy, detail_w, 3.2);
+                            }
+                            GdipResetClip(g);
+                            // Solid bottom composer bar backdrop + top divider
+                            fill_rect(g, detail_bg, detail_x, clip_bot, detail_w, h - clip_bot);
+                            fill_rect(g, border, detail_x, clip_bot, detail_w, 1.0);
                         }
 
                         // Bottom composer
@@ -1583,12 +1810,13 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         let sc = ui.list_scroll;
                         draw_text(g, "Settings", 18.0, true, white, sx, 18.0 - sc, 260.0, 28.0, false);
                         draw_text(g, "Background & Two-Way Sync", 12.0, true, muted, sx, 50.0 - sc, 320.0, 18.0, false);
-                        draw_text(g, "Startup & WinRust Side Pane", 12.0, true, muted, sx, 268.0 - sc, 320.0, 18.0, false);
+                        draw_text(g, "Startup & WinRust Side Pane", 12.0, true, muted, sx, 332.0 - sc, 320.0, 18.0, false);
 
                         let rows = [
                             (ControlId::ToggleMinimizeToTray, "Minimize to System Tray on Close", "Keep PhoneLink Rust running in the tray when you close the window", ui.settings.minimize_to_tray),
                             (ControlId::ToggleWindowsNotifs, "Windows Notification Popups", "Show native Windows popups when new phone alerts or files arrive", ui.settings.windows_notifs),
                             (ControlId::ToggleAutoClipboard, "Auto Two-Way Clipboard Sync", "Automatically sync copied text between your PC and paired Android phone", ui.settings.auto_clipboard),
+                            (ControlId::ToggleHideOldUnnamed, "Hide Old Unnamed Messages (>30d)", "Hide conversations from unsaved numbers older than 30 days", ui.settings.hide_old_unnamed),
                             (ControlId::ToggleRunAtStartup, "Run at Windows Startup", "Start PhoneLink Rust automatically in the background when you sign in", ui.settings.run_at_startup),
                             (ControlId::ToggleStartPane, "Start Menu Side Pane", "Show PhoneLink companion beside WinRust's Start Menu", ui.settings.start_menu_pane),
                             (ControlId::ToggleQuickPane, "Quick Settings Side Pane", "Show PhoneLink companion beside WinRust's Quick Settings panel", ui.settings.quick_settings_pane),
@@ -1610,22 +1838,75 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         }
 
                         // Security & Pairing card
-                        let sec_y = 558.0 - sc;
+                        let sec_y = 622.0 - sc;
+                        let active_pin = phone.active_pair_pin().map(|s| s.to_string());
+                        let active_fp = phone.active_pair_fp().map(|s| s.to_string());
+                        let pending_sas = phone.active_pending_sas().map(|s| s.to_string());
+                        let sec_h = if pending_sas.is_some() { 172.0 } else if active_pin.is_some() { 268.0 } else { 102.0 };
                         draw_text(g, "Security & Privacy", 12.0, true, muted, sx, sec_y, 260.0, 18.0, false);
-                        fill_round_rect(g, card_bg, sx, sec_y + 24.0, sw, 102.0, 12.0);
-                        stroke_round_rect(g, border, 1.0, sx, sec_y + 24.0, sw, 102.0, 12.0);
-                        let pstatus = if let Some(pin) = phone.active_pair_pin() {
-                            format!("Pairing Open — Enter PIN {pin} on your phone")
+                        fill_round_rect(g, card_bg, sx, sec_y + 24.0, sw, sec_h, 12.0);
+                        stroke_round_rect(g, border, 1.0, sx, sec_y + 24.0, sw, sec_h, 12.0);
+                        let pstatus = if let Some(ref sas) = pending_sas {
+                            format!("Verify Match Code on Phone: {} {}", &sas[..3], &sas[3..])
+                        } else if active_pin.is_some() {
+                            "Pairing Open — Scan QR below or tap Pair (Code) on Phone".to_string()
                         } else if phone.pair_cfg.paired {
-                            format!("Paired & Encrypted (AES-256-GCM) • PC ID: {}", phone.pair_cfg.pc_id)
+                            format!("Paired & Encrypted (ECDH + AES-256-GCM) • PC ID: {}", phone.pair_cfg.pc_id)
                         } else {
-                            "Not paired yet — generate a 6-digit PIN below".to_string()
+                            "Not paired yet — click below to generate a Pairing QR".to_string()
                         };
-                        draw_text(g, &pstatus, 12.5, true, if phone.active_pair_pin().is_some() { argb(255, 255, 214, 102) } else { green }, sx + 16.0, sec_y + 36.0, sw - 32.0, 20.0, false);
-                        draw_text(g, "Zero cloud accounts. All data stays strictly between your paired PC and phone.", 11.5, false, muted, sx + 16.0, sec_y + 55.0, sw - 32.0, 16.0, false);
+                        draw_text(g, &pstatus, 12.5, true, if active_pin.is_some() || pending_sas.is_some() { argb(255, 255, 214, 102) } else { green }, sx + 16.0, sec_y + 36.0, sw - 32.0, 20.0, false);
+                        draw_text(g, "Zero cloud accounts. ECDH P-256 + pubkey-pinned QR / SAS approval.", 11.5, false, muted, sx + 16.0, sec_y + 55.0, sw - 32.0, 16.0, false);
                         if let Some(r) = hits.iter().rev().find(|h| h.id == ControlId::PairPhone && h.y > 200.0 - sc) {
                             fill_round_rect(g, if ui.hover_id == Some(ControlId::PairPhone) { sel_bg } else { accent }, r.x, r.y, r.w, r.h, 17.0);
-                            draw_text(g, "Generate 6-Digit Pairing PIN", 12.0, true, white, r.x, r.y, r.w, r.h, true);
+                            draw_text(g, "Generate Pairing QR", 12.0, true, white, r.x, r.y, r.w, r.h, true);
+                        }
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::UnpairPhone) {
+                            fill_round_rect(g, if ui.hover_id == Some(ControlId::UnpairPhone) { red } else { argb(255, 62, 34, 38) }, r.x, r.y, r.w, r.h, 17.0);
+                            draw_text(g, "Unpair & Rotate Key", 12.0, true, white, r.x, r.y, r.w, r.h, true);
+                        }
+                        if pending_sas.is_some() {
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::ApproveSas) {
+                                fill_round_rect(g, green, r.x, r.y, r.w, r.h, 16.0);
+                                draw_text(g, "Approve Match", 12.0, true, white, r.x, r.y, r.w, r.h, true);
+                            }
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::DenySas) {
+                                fill_round_rect(g, red, r.x, r.y, r.w, r.h, 16.0);
+                                draw_text(g, "Deny", 12.0, true, white, r.x, r.y, r.w, r.h, true);
+                            }
+                        } else if let (Some(ref pin), Some(ref fp)) = (active_pin, active_fp) {
+                            let ip = if phone.pair_cfg.pc_id.starts_with("demo") { "192.168.1.42".to_string() } else { local_lan_ipv4() };
+                            let uri = format!("phonelink://pair?ip={ip}&pin={pin}&id={}&fp={fp}", phone.pair_cfg.pc_id);
+                            if let Some(qr) = encode_qr_v5_l(uri.as_bytes()) {
+                                let cell = 3.5_f32;
+                                let quiet = 10.0_f32;
+                                let box_sz = qr.size as f32 * cell + quiet * 2.0;
+                                let qx = sx + 16.0;
+                                let qy = sec_y + 124.0;
+                                fill_round_rect(g, argb(255, 255, 255, 255), qx, qy, box_sz, box_sz, 8.0);
+                                let black = argb(255, 16, 16, 20);
+                                for r_i in 0..qr.size {
+                                    for c_i in 0..qr.size {
+                                        if qr.get(r_i, c_i) {
+                                            fill_rect(g, black, qx + quiet + c_i as f32 * cell, qy + quiet + r_i as f32 * cell, cell + 0.15, cell + 0.15);
+                                        }
+                                    }
+                                }
+                                let tx = qx + box_sz + 18.0;
+                                let tw = (sw - box_sz - 50.0).max(120.0);
+                                draw_text(g, "Scan with Phone Camera", 13.5, true, white, tx, qy + 16.0, tw, 22.0, false);
+                                draw_text_wrap(
+                                    g,
+                                    &format!("Scan this pubkey-pinned QR code on your Android phone, or tap 'Pair (Verify Code)' in the app for 1-click SAS approval.\n\nPC IP: {ip}"),
+                                    11.5,
+                                    false,
+                                    muted,
+                                    tx,
+                                    qy + 44.0,
+                                    tw,
+                                    100.0,
+                                );
+                            }
                         }
                     }
                 }
@@ -1645,5 +1926,21 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
         SelectObject(mem_dc, old_bmp);
         DeleteObject(mem_bmp);
         DeleteDC(mem_dc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_otp_extraction_and_categories() {
+        assert_eq!(extract_otp_code("G-482913 is your Google verification code."), Some("482913".into()));
+        assert_eq!(extract_otp_code("Your one-time login code is 123-456."), Some("123456".into()));
+        assert_eq!(extract_otp_code("Use security code 839201 to sign in."), Some("839201".into()));
+        assert_eq!(extract_otp_code("See you in 2026! Total is $1250."), None);
+        assert_eq!(classify_thread("22395", "22395", "G-482913 is your Google verification code."), MsgCategory::Codes);
+        assert_eq!(classify_thread("89800", "89800", "20% off today! Reply STOP to opt out."), MsgCategory::Promo);
+        assert_eq!(classify_thread("+15551234567", "Alex", "Hey are we still on for dinner?"), MsgCategory::Personal);
     }
 }

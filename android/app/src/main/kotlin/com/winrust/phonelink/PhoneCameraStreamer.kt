@@ -102,15 +102,15 @@ class PhoneCameraStreamer(private val ctx: Context) {
                 val portNow = targetPort
                 Thread {
                     try {
-                        val key = PairStore.keyBytes(ctx) ?: return@Thread
-                        val enc = PhoneLinkCrypto.encrypt(key, jpeg)
+                        val keys = PairStore.sessionKeys(ctx) ?: return@Thread
+                        val enc = PhoneLinkCrypto.encryptV2(keys.p2c, PairStore.nextCamSeq(), "p2c", "/camera_frame", jpeg)
                         val conn = (URL("http://$ipNow:$portNow/camera_frame?rot=$autoRotationDeg").openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"
                             doOutput = true
                             connectTimeout = 1200
                             readTimeout = 1500
                             setRequestProperty("Content-Type", "application/octet-stream")
-                            setRequestProperty("X-PL-Enc", "1")
+                            setRequestProperty("X-PL-Enc", "2")
                             setFixedLengthStreamingMode(enc.size)
                         }
                         conn.outputStream.use { it.write(enc) }

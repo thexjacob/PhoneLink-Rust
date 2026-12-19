@@ -23,7 +23,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -49,8 +51,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 
+data class PendingQrPair(
+    val ip: String,
+    val pin: String,
+    val id: String,
+    val fp: String,
+)
+
 class MainActivity : ComponentActivity() {
     private val refreshTick = mutableIntStateOf(0)
+    private val pendingQr = mutableStateOf<PendingQrPair?>(null)
+    private val activeSas = mutableStateOf("")
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -74,13 +85,52 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         startLinkService()
+        handlePairDeepLink(intent)
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF3B82F6))) {
                 Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF121216)) {
                     val tick = refreshTick.intValue
+                    val qrPrompt = pendingQr.value
+                    val sasCode = activeSas.value
+                    if (qrPrompt != null) {
+                        val alreadyPaired = PairStore.isPaired(this)
+                        AlertDialog(
+                            onDismissRequest = { pendingQr.value = null },
+                            title = { Text("Pair with PC?") },
+                            text = {
+                                Text(
+                                    if (alreadyPaired)
+                                        "WARNING: Your phone is already paired to a PC. Pairing with ${qrPrompt.ip} will replace your current pairing and sync SMS, calls, notifications, and photos to this PC."
+                                    else
+                                        "Pair PhoneLink Companion with PC at ${qrPrompt.ip} using pubkey-pinned ECDH encryption?"
+                                )
+                            },
+                            confirmButton = {
+                                Button(onClick = {
+                                    val p = qrPrompt
+                                    pendingQr.value = null
+                                    Toast.makeText(this, "Pairing with ${p.ip}...", Toast.LENGTH_SHORT).show()
+                                    PhoneLinkService.pairWithQr(this, p.ip, p.pin, p.id, p.fp) { _, msg ->
+                                        runOnUiThread {
+                                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                                            refreshTick.intValue++
+                                        }
+                                    }
+                                }) {
+                                    Text("Pair")
+                                }
+                            },
+                            dismissButton = {
+                                OutlinedButton(onClick = { pendingQr.value = null }) {
+                                    Text("Cancel")
+                                }
+                            },
+                        )
+                    }
                     CompanionScreen(
                         permTick = tick,
+                        activeSas = sasCode,
                         checkPerm = { hasPerm(it) },
                         notifAccessGranted = { PhoneLinkNotificationListener.instance != null },
                         onRequestPermissions = { requestAllPermissions() },
@@ -92,18 +142,32 @@ class MainActivity : ComponentActivity() {
                             startLinkService()
                             Toast.makeText(this, "Reconnecting over Wi-Fi...", Toast.LENGTH_SHORT).show()
                         },
-                        onPairPin = { pin ->
-                            PhoneLinkService.pairWithPin(this, pin) { _, msg ->
-                                runOnUiThread {
-                                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                                    refreshTick.intValue++
-                                }
-                            }
+                        onStartSasPair = {
+                            PhoneLinkService.pairWithSas(
+                                this,
+                                onSasReady = { code -> runOnUiThread { activeSas.value = code } },
+                                onDone = { _, msg ->
+                                    runOnUiThread {
+                                        activeSas.value = ""
+                                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                                        refreshTick.intValue++
+                                    }
+                                },
+                            )
                         },
                         onUnpair = {
                             PairStore.clear(this)
-                            PhoneLinkService.status.value = PhoneLinkService.status.value.copy(paired = false, connected = false, lastAction = "Unpaired — enter PIN from PC")
+                            PhoneLinkService.pairedIp = ""
+                            PhoneLinkService.status.value = PhoneLinkService.status.value.copy(paired = false, connected = false, lastAction = "Unpaired — scan QR or tap Pair")
                             refreshTick.intValue++
+                        },
+                        onScanQr = {
+                            try {
+                                startActivity(Intent("android.media.action.STILL_IMAGE_CAMERA"))
+                                Toast.makeText(this, "Point camera at the PC QR code and tap the PhoneLink link", Toast.LENGTH_LONG).show()
+                            } catch (_: Throwable) {
+                                Toast.makeText(this, "Open your Camera app and scan the PC QR code", Toast.LENGTH_LONG).show()
+                            }
                         },
                         onSendClipboardToPc = {
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -124,6 +188,29 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handlePairDeepLink(intent)
+    }
+
+    private fun handlePairDeepLink(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme != "phonelink" || uri.host != "pair") return
+        val ip = uri.getQueryParameter("ip")?.trim().orEmpty()
+        val pin = uri.getQueryParameter("pin")?.trim().orEmpty()
+        val id = uri.getQueryParameter("id")?.trim().orEmpty()
+        val fp = uri.getQueryParameter("fp")?.trim().orEmpty()
+        if (!PhoneLinkCrypto.isPrivateIpv4(ip)) {
+            Toast.makeText(this, "Blocked unsafe pairing link (non-LAN IP)", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (pin.length != 6 || !pin.all { it.isDigit() } || fp.length != 32) {
+            Toast.makeText(this, "Invalid QR pairing link", Toast.LENGTH_LONG).show()
+            return
+        }
+        pendingQr.value = PendingQrPair(ip = ip, pin = pin, id = id, fp = fp)
     }
 
     override fun onResume() {
@@ -179,14 +266,16 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CompanionScreen(
     permTick: Int,
+    activeSas: String,
     checkPerm: (String) -> Boolean,
     notifAccessGranted: () -> Boolean,
     onRequestPermissions: () -> Unit,
     onOpenAppInfo: () -> Unit,
     onOpenNotifAccess: () -> Unit,
     onRestartService: () -> Unit,
-    onPairPin: (String) -> Unit,
+    onStartSasPair: () -> Unit,
     onUnpair: () -> Unit,
+    onScanQr: () -> Unit,
     onSendClipboardToPc: () -> Unit,
     isPaired: () -> Boolean,
     runAtStartup: () -> Boolean,
@@ -195,7 +284,6 @@ private fun CompanionScreen(
     val _t = permTick
     val st by PhoneLinkService.status.collectAsState()
     var manualIp by remember { mutableStateOf(PhoneLinkService.manualPcIp) }
-    var pinInput by remember { mutableStateOf("") }
     val pairedNow = st.paired || isPaired()
 
     val smsOk = checkPerm(Manifest.permission.READ_SMS) && checkPerm(Manifest.permission.SEND_SMS)
@@ -248,19 +336,20 @@ private fun CompanionScreen(
                         }
                     }
                 } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedTextField(
-                            value = pinInput,
-                            onValueChange = { if (it.length <= 6) pinInput = it.filter { c -> c.isDigit() } },
-                            label = { Text("6-digit PIN from PC") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
+                    if (activeSas.length == 6) {
+                        Text(
+                            "Verify match code on PC: ${activeSas.substring(0, 3)} ${activeSas.substring(3)}",
+                            color = Color(0xFFFBBF24),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
                         )
-                        Button(
-                            onClick = { onPairPin(pinInput) },
-                            enabled = pinInput.length == 6,
-                        ) {
-                            Text("Pair")
+                        Text("Click 'Approve Match' in PC Settings to complete pairing.", color = Color(0xFF9CA3AF), fontSize = 12.sp)
+                    } else {
+                        Button(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {
+                            Text("Scan Pair QR Code (Camera)")
+                        }
+                        OutlinedButton(onClick = onStartSasPair, modifier = Modifier.fillMaxWidth()) {
+                            Text("Pair with PC (Verify 6-Digit Code)", color = Color(0xFF60A5FA))
                         }
                     }
                 }

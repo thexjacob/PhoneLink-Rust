@@ -3,6 +3,7 @@
 mod camera;
 mod crypto;
 mod phone;
+mod qr;
 mod ui;
 
 use std::collections::HashSet;
@@ -51,8 +52,35 @@ const ID_TRAY_QUIT: usize = 2005;
 const TIMER_POLL: usize = 1;
 const TIMER_SNAP: usize = 2;
 const TIMER_CAM: usize = 3;
+const TIMER_TOAST: usize = 4;
 
 fn wide_null(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+fn is_clipboard_excluded() -> bool {
+    unsafe {
+        let f1 = RegisterClipboardFormatW(wide_null("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
+        if f1 != 0 && IsClipboardFormatAvailable(f1) != 0 {
+            return true;
+        }
+        let f2 = RegisterClipboardFormatW(wide_null("CanIncludeInClipboardHistory").as_ptr());
+        if f2 != 0 && IsClipboardFormatAvailable(f2) != 0 {
+            if OpenClipboard(ptr::null_mut()) != 0 {
+                let mut excluded = false;
+                let h = GetClipboardData(f2);
+                if !h.is_null() {
+                    let p = GlobalLock(h) as *const u32;
+                    if !p.is_null() {
+                        if *p == 0 { excluded = true; }
+                        GlobalUnlock(h);
+                    }
+                }
+                CloseClipboard();
+                if excluded { return true; }
+            }
+        }
+        false
+    }
+}
 
 fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     unsafe {
@@ -86,6 +114,45 @@ fn write_clipboard_text(hwnd: HWND, text: &str) {
                 ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
                 GlobalUnlock(hmem);
                 SetClipboardData(13, hmem);
+            }
+        }
+        CloseClipboard();
+    }
+}
+
+/// Writes sensitive text (such as a 2FA code) to the Windows clipboard while flagging it
+/// to be excluded from Win+V Clipboard History, Cloud Clipboard, and clipboard monitors.
+fn write_sensitive_clipboard_text(hwnd: HWND, text: &str) {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 { return; }
+        EmptyClipboard();
+        let w = wide_null(text);
+        let bytes = w.len() * 2;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if !hmem.is_null() {
+            let p = GlobalLock(hmem) as *mut u16;
+            if !p.is_null() {
+                ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                GlobalUnlock(hmem);
+                SetClipboardData(13, hmem);
+            }
+        }
+        for fmt_name in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ] {
+            let fmt = RegisterClipboardFormatW(wide_null(fmt_name).as_ptr());
+            if fmt != 0 {
+                let hm = GlobalAlloc(GMEM_MOVEABLE, 4);
+                if !hm.is_null() {
+                    let p = GlobalLock(hm) as *mut u32;
+                    if !p.is_null() {
+                        *p = 0;
+                        GlobalUnlock(hm);
+                        SetClipboardData(fmt, hm);
+                    }
+                }
             }
         }
         CloseClipboard();
@@ -316,12 +383,12 @@ impl App {
             if self.ui.settings.auto_clipboard {
                 self.last_synced_clip = txt.clone();
                 write_clipboard_text(self.hwnd, &txt);
-                self.ui.toast = "Clipboard synced from phone".into();
+                self.set_toast("Clipboard synced from phone");
             }
         }
         if let Some((seq, title, body)) = event_update {
             self.last_event_seq = seq;
-            self.ui.toast = body.clone();
+            self.set_toast(body.clone());
             if self.ui.settings.windows_notifs {
                 unsafe { show_tray_popup(self.hwnd, &title, &body); }
             }
@@ -346,6 +413,13 @@ impl App {
     }
 
     fn invalidate(&self) { unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); } }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.ui.toast = msg.into();
+        if !self.ui.toast.is_empty() {
+            unsafe { SetTimer(self.hwnd, TIMER_TOAST, 3500, None); }
+        }
+    }
 
     fn trigger_poll(&self) {
         let phone = Arc::clone(&self.phone);
@@ -525,10 +599,28 @@ impl App {
                 self.ui.toast = action_dismiss_notif(&self.phone, &key);
                 self.ui.selected_notif_key.clear();
             }
+            ControlId::NotifCopyCodeBtn => {
+                if let Some(code) = self.phone.lock().ok().and_then(|p| self.ui.active_notif_otp(&p)) {
+                    self.last_synced_clip = code.clone();
+                    write_sensitive_clipboard_text(self.hwnd, &code);
+                    self.ui.toast = format!("Copied code {code} (excluded from Win+V)");
+                }
+            }
             ControlId::NotifReplyInput => self.ui.focus = FocusField::NotifReply,
             ControlId::NotifReplySendBtn => { self.send_notif_reply(); return; }
 
             // Messages
+            ControlId::MsgCat(cat) => {
+                self.ui.msg_category = cat;
+                self.ui.list_scroll = 0.0;
+            }
+            ControlId::SmsCopyCodeBtn => {
+                if let Some(code) = self.phone.lock().ok().and_then(|p| self.ui.active_thread_otp(&p)) {
+                    self.last_synced_clip = code.clone();
+                    write_sensitive_clipboard_text(self.hwnd, &code);
+                    self.ui.toast = format!("Copied code {code} (excluded from Win+V)");
+                }
+            }
             ControlId::SearchInput => self.ui.focus = FocusField::Search,
             ControlId::SmsNewBtn => {
                 self.ui.selected_thread.clear();
@@ -654,10 +746,16 @@ impl App {
             ControlId::CamToggleTorch => { self.ui.toast = action_camera_torch(&self.phone); }
             ControlId::CamSnapshot => { self.ui.toast = action_camera_snapshot(&self.phone); }
             ControlId::CamCopyUrl => {
-                write_clipboard_text(self.hwnd, "http://127.0.0.1:41717/camera.mjpeg");
-                self.ui.toast = "Copied MJPEG stream URL!".into();
+                write_clipboard_text(self.hwnd, &camera_mjpeg_url());
+                self.ui.toast = "Copied authenticated MJPEG stream URL!".into();
             }
             ControlId::PairPhone => { self.ui.toast = action_start_pairing(&self.phone); }
+            ControlId::UnpairPhone => { self.ui.toast = action_unpair_phone(&self.phone); }
+            ControlId::ApproveSas => {
+                let sas = self.phone.lock().ok().and_then(|p| p.active_pending_sas().map(|s| s.to_string())).unwrap_or_default();
+                self.ui.toast = action_approve_sas(&self.phone, &sas);
+            }
+            ControlId::DenySas => { self.ui.toast = action_deny_sas(&self.phone); }
             ControlId::ToggleMinimizeToTray => {
                 self.ui.settings.minimize_to_tray = !self.ui.settings.minimize_to_tray;
                 self.ui.settings.save();
@@ -672,6 +770,11 @@ impl App {
                 self.ui.settings.auto_clipboard = !self.ui.settings.auto_clipboard;
                 self.ui.settings.save();
                 self.ui.toast = if self.ui.settings.auto_clipboard { "Auto two-way clipboard sync: On".into() } else { "Auto two-way clipboard sync: Off".into() };
+            }
+            ControlId::ToggleHideOldUnnamed => {
+                self.ui.settings.hide_old_unnamed = !self.ui.settings.hide_old_unnamed;
+                self.ui.settings.save();
+                self.ui.toast = if self.ui.settings.hide_old_unnamed { "Hiding unnamed messages > 30 days".into() } else { "Showing all unnamed messages".into() };
             }
             ControlId::ToggleStartPane => {
                 self.ui.settings.start_menu_pane = !self.ui.settings.start_menu_pane;
@@ -718,6 +821,9 @@ impl App {
                     let _ = std::process::Command::new(exe).spawn();
                 }
             }
+        }
+        if !self.ui.toast.is_empty() {
+            unsafe { SetTimer(self.hwnd, TIMER_TOAST, 3500, None); }
         }
         self.invalidate();
     }
@@ -767,6 +873,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     app.invalidate();
                 }
             }
+            else if wparam == TIMER_TOAST {
+                KillTimer(hwnd, TIMER_TOAST);
+                if !app.ui.toast.is_empty() {
+                    app.ui.toast.clear();
+                    app.invalidate();
+                }
+            }
             0
         }
         WM_REFRESH_UI => {
@@ -775,7 +888,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_CLIPBOARDUPDATE => {
-            if !app.ui.pane_mode && app.ui.settings.auto_clipboard {
+            if !app.ui.pane_mode && app.ui.settings.auto_clipboard && !is_clipboard_excluded() {
                 if let Some(txt) = read_clipboard_text(hwnd) {
                     let trimmed = txt.trim();
                     if !trimmed.is_empty() && txt.len() <= 16384 && txt != app.last_synced_clip {
@@ -855,7 +968,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_TOAST => {
             if lparam != 0 {
-                app.ui.toast = *Box::from_raw(lparam as *mut String);
+                let msg = *Box::from_raw(lparam as *mut String);
+                app.set_toast(msg);
                 app.invalidate();
             }
             0
@@ -881,9 +995,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             ScreenToClient(hwnd, &mut pt);
             let lx = pt.x as f32 / app.ui.dpi_scale;
             if !app.ui.pane_mode && app.ui.active_tab == AppTab::Messages && lx > 520.0 {
-                app.ui.chat_scroll = (app.ui.chat_scroll + delta * 0.45).max(0.0);
+                app.ui.chat_scroll = (app.ui.chat_scroll + delta * 0.28).max(0.0);
             } else {
-                app.ui.list_scroll = (app.ui.list_scroll - delta * 0.45).max(0.0);
+                app.ui.list_scroll = (app.ui.list_scroll - delta * 0.30).max(0.0);
             }
             app.invalidate();
             0
@@ -953,6 +1067,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             KillTimer(hwnd, TIMER_SNAP);
             KillTimer(hwnd, TIMER_POLL);
             KillTimer(hwnd, TIMER_CAM);
+            KillTimer(hwnd, TIMER_TOAST);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
             PostQuitMessage(0);
@@ -962,14 +1077,119 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+fn populate_demo_state(phone: &Arc<Mutex<PhoneState>>, ui: &mut UiState, tab: &str) {
+    if let std::result::Result::Ok(mut p) = phone.lock() {
+        p.transport = Transport::WifiApp;
+        p.device_name = "Pixel 10 Pro".into();
+        p.wifi_ip = "192.168.1.42".into();
+        p.wifi_last_seen = Some(std::time::Instant::now());
+        p.battery_pct = 86;
+        p.charging = true;
+        p.dnd_enabled = false;
+        p.ringer_mode = "Sound".into();
+        p.media = MediaState {
+            playing: true,
+            app: "Spotify".into(),
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+        };
+        p.pair_cfg.pc_id = "demo7f4a9c2e1b08".into();
+        p.pair_cfg.paired = true;
+        p.pair_pin = "482913".into();
+        p.pair_fp_remote = "9a3f8c21d4e07b65c1a2e8f04b9d3e17".into();
+        p.pair_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(600));
+        let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        p.notifications = vec![
+            NotificationItem {
+                key: "demo_1".into(),
+                app: "Messages".into(),
+                title: "22395 • Google".into(),
+                body: "G-482913 is your Google verification code. Don't share it with anyone.".into(),
+                can_reply: false,
+                time_str: "Just now".into(),
+            },
+            NotificationItem {
+                key: "demo_2".into(),
+                app: "Messages".into(),
+                title: "Alex Rivera".into(),
+                body: "Just finished the trail loop — coffee at 11?".into(),
+                can_reply: true,
+                time_str: "4m ago".into(),
+            },
+            NotificationItem {
+                key: "demo_3".into(),
+                app: "Calendar".into(),
+                title: "Design Review".into(),
+                body: "Starts in 15 minutes • Conference Room B".into(),
+                can_reply: false,
+                time_str: "12m ago".into(),
+            },
+            NotificationItem {
+                key: "demo_4".into(),
+                app: "GitHub".into(),
+                title: "PhoneLink-Rust v1.3.0".into(),
+                body: "All security audit checks passed (0 Critical, 0 High).".into(),
+                can_reply: false,
+                time_str: "28m ago".into(),
+            },
+        ];
+        p.pinned_notifs = vec!["demo_1".into()];
+        p.messages = vec![
+            MessageItem { address: "22395".into(), sender: "22395".into(), body: "G-482913 is your Google verification code. Don't share it with anyone.".into(), is_me: false, time_str: "10:24 AM".into(), date_sec: now_s },
+            MessageItem { address: "+15550192834".into(), sender: "Alex Rivera".into(), body: "Awesome, see you at the roastery at 11!".into(), is_me: false, time_str: "10:18 AM".into(), date_sec: now_s - 360 },
+            MessageItem { address: "+15550192834".into(), sender: "Alex Rivera".into(), body: "Sounds good! Bringing my laptop too.".into(), is_me: true, time_str: "10:15 AM".into(), date_sec: now_s - 540 },
+            MessageItem { address: "+15550192834".into(), sender: "Alex Rivera".into(), body: "Just finished the trail loop — coffee at 11?".into(), is_me: false, time_str: "10:12 AM".into(), date_sec: now_s - 720 },
+            MessageItem { address: "+15550147721".into(), sender: "Jordan Lee".into(), body: "Sent over the weekend cabin photos!".into(), is_me: false, time_str: "9:42 AM".into(), date_sec: now_s - 2400 },
+            MessageItem { address: "89800".into(), sender: "89800".into(), body: "Flash Sale! 25% off outdoor gear today only. Reply STOP to opt out.".into(), is_me: false, time_str: "Yesterday".into(), date_sec: now_s - 86400 },
+            MessageItem { address: "+15550188310".into(), sender: "Morgan Chase".into(), body: "Dinner still on for Friday night?".into(), is_me: false, time_str: "Yesterday".into(), date_sec: now_s - 90000 },
+        ];
+        p.calls = vec![
+            CallItem { number: "+15550192834".into(), name: "Alex Rivera".into(), call_type: "Incoming".into(), duration_s: 245, time_str: "9:30 AM".into() },
+            CallItem { number: "+15550147721".into(), name: "Jordan Lee".into(), call_type: "Outgoing".into(), duration_s: 112, time_str: "Yesterday".into() },
+            CallItem { number: "+15550188310".into(), name: "Morgan Chase".into(), call_type: "Missed".into(), duration_s: 0, time_str: "Dec 17".into() },
+        ];
+        p.contacts = vec![
+            ContactItem { name: "Alex Rivera".into(), number: "+15550192834".into() },
+            ContactItem { name: "Jordan Lee".into(), number: "+15550147721".into() },
+            ContactItem { name: "Morgan Chase".into(), number: "+15550188310".into() },
+        ];
+        p.photos.clear();
+        p.status_line = "Connected over Wi-Fi (192.168.1.42)".into();
+    }
+    match tab {
+        "notifications" => {
+            ui.active_tab = AppTab::Notifications;
+            ui.selected_notif_key = "demo_1".into();
+        }
+        "camera" => {
+            ui.active_tab = AppTab::Camera;
+        }
+        "settings" => {
+            ui.active_tab = AppTab::Settings;
+            ui.list_scroll = 250.0;
+        }
+        _ => {
+            ui.active_tab = AppTab::Messages;
+            ui.selected_thread = "22395".into();
+        }
+    }
+}
+
 fn main() {
-    let pane_mode = std::env::args().any(|a| a == "--winrust-pane");
+    let args: Vec<String> = std::env::args().collect();
+    let pane_mode = args.iter().any(|a| a == "--winrust-pane");
+    let demo_mode = args.iter().any(|a| a == "--demo");
+    let demo_tab = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--demo-tab="))
+        .unwrap_or("messages")
+        .to_string();
     unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
     if pane_mode {
         let mname = wide_null("Local\\phonelink-rust-winrust-pane");
         let mtx = unsafe { CreateMutexW(ptr::null(), 0, mname.as_ptr()) };
         if mtx.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return; }
-    } else {
+    } else if !demo_mode {
         let mname = wide_null("Local\\phonelink-rust-app");
         let mtx = unsafe { CreateMutexW(ptr::null(), 0, mname.as_ptr()) };
         if mtx.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -983,7 +1203,9 @@ fn main() {
     }
     let _gdip = GdiPlusGuard::init();
     let phone = Arc::new(Mutex::new(PhoneState::new()));
-    spawn_kde_connect_discovery(Arc::clone(&phone));
+    if !demo_mode {
+        spawn_kde_connect_discovery(Arc::clone(&phone));
+    }
 
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(ptr::null());
@@ -1024,20 +1246,28 @@ fn main() {
 
         let mut app = Box::new(App::new(hwnd, pane_mode, Arc::clone(&phone)));
         app.update_dpi_and_size();
-        app.trigger_poll();
+        if demo_mode {
+            populate_demo_state(&phone, &mut app.ui, &demo_tab);
+            app.quitting = true;
+        } else {
+            app.trigger_poll();
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
 
         let hwnd_cb = hwnd as isize;
-        spawn_wifi_companion_server(phone, Box::new(move || { PostMessageW(hwnd_cb as HWND, WM_REFRESH_UI, 0, 0); }));
-
-        DragAcceptFiles(hwnd, 1);
-        SetTimer(hwnd, TIMER_POLL, 4500, None);
+        if !demo_mode {
+            spawn_wifi_companion_server(phone, Box::new(move || { PostMessageW(hwnd_cb as HWND, WM_REFRESH_UI, 0, 0); }));
+            DragAcceptFiles(hwnd, 1);
+            SetTimer(hwnd, TIMER_POLL, 4500, None);
+        }
         if pane_mode {
             SetTimer(hwnd, TIMER_SNAP, 40, None);
         } else {
-            add_tray_icon(hwnd, app_icon);
-            AddClipboardFormatListener(hwnd);
-            SetTimer(hwnd, TIMER_CAM, 66, None);
+            if !demo_mode {
+                add_tray_icon(hwnd, app_icon);
+                AddClipboardFormatListener(hwnd);
+                SetTimer(hwnd, TIMER_CAM, 66, None);
+            }
             ShowWindow(hwnd, SW_SHOW);
         }
 

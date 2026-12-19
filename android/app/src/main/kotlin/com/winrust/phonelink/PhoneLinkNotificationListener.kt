@@ -10,6 +10,7 @@ import android.media.session.PlaybackState
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -31,11 +32,21 @@ data class NowPlayingInfo(
     val artist: String = "",
 )
 
+data class CapturedRcsMsg(
+    val conversation: String,
+    val sender: String,
+    val body: String,
+    val dateMs: Long,
+)
+
 class PhoneLinkNotificationListener : NotificationListenerService() {
     companion object {
         @Volatile
         var instance: PhoneLinkNotificationListener? = null
         val current = CopyOnWriteArrayList<MirroredNotif>()
+        val capturedRcs = CopyOnWriteArrayList<CapturedRcsMsg>()
+        @Volatile
+        var rcsVersion: Long = 0L
         @Volatile
         var nowPlaying: NowPlayingInfo = NowPlayingInfo()
 
@@ -84,7 +95,49 @@ class PhoneLinkNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn != null) captureMessagingNotif(sbn)
         refreshAll()
+    }
+
+    private fun captureMessagingNotif(sbn: StatusBarNotification) {
+        val pkg = sbn.packageName.orEmpty()
+        if (pkg != "com.google.android.apps.messaging" && pkg != "com.samsung.android.messaging") return
+        try {
+            val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(sbn.notification)
+            if (style != null && style.messages.isNotEmpty()) {
+                val convTitle = style.conversationTitle?.toString()?.trim().orEmpty()
+                for (m in style.messages) {
+                    val body = m.text?.toString()?.trim().orEmpty()
+                    if (body.isEmpty()) continue
+                    val sender = m.person?.name?.toString()?.trim().orEmpty()
+                    val conv = convTitle.ifEmpty { sender }
+                    if (conv.isEmpty()) continue
+                    addCapturedRcs(CapturedRcsMsg(conv, sender.ifEmpty { conv }, body, m.timestamp.takeIf { it > 0 } ?: sbn.postTime))
+                }
+                return
+            }
+            val extras = sbn.notification?.extras ?: return
+            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+            val text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()?.ifEmpty { null }
+                ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+            if (title.isNotEmpty() && text.isNotEmpty()) {
+                addCapturedRcs(CapturedRcsMsg(title, title, text, sbn.postTime))
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun addCapturedRcs(msg: CapturedRcsMsg) {
+        val dup = capturedRcs.any {
+            it.conversation == msg.conversation &&
+                it.body == msg.body &&
+                kotlin.math.abs(it.dateMs - msg.dateMs) < 10_000L
+        }
+        if (dup) return
+        capturedRcs.add(0, msg)
+        while (capturedRcs.size > 120) {
+            capturedRcs.removeAt(capturedRcs.size - 1)
+        }
+        rcsVersion++
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
@@ -98,6 +151,7 @@ class PhoneLinkNotificationListener : NotificationListenerService() {
         val fmt = SimpleDateFormat("h:mm a", Locale.US)
         for (sbn in active) {
             if (sbn.packageName == packageName) continue
+            captureMessagingNotif(sbn)
             val extras = sbn.notification?.extras ?: continue
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
             val text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
