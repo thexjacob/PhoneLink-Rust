@@ -1,6 +1,8 @@
 package com.winrust.phonelink
 
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -103,6 +105,15 @@ class MainActivity : ComponentActivity() {
                             PhoneLinkService.status.value = PhoneLinkService.status.value.copy(paired = false, connected = false, lastAction = "Unpaired — enter PIN from PC")
                             refreshTick.intValue++
                         },
+                        onSendClipboardToPc = {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                            PhoneLinkService.sendClipboardToPc(this, clip) { _, msg ->
+                                runOnUiThread {
+                                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
                         isPaired = { PairStore.isPaired(this) },
                         runAtStartup = { PairStore.runAtStartup(this) },
                         onToggleRunAtStartup = { on ->
@@ -176,6 +187,7 @@ private fun CompanionScreen(
     onRestartService: () -> Unit,
     onPairPin: (String) -> Unit,
     onUnpair: () -> Unit,
+    onSendClipboardToPc: () -> Unit,
     isPaired: () -> Boolean,
     runAtStartup: () -> Boolean,
     onToggleRunAtStartup: (Boolean) -> Unit,
@@ -223,8 +235,17 @@ private fun CompanionScreen(
                 }
                 Text(st.lastAction, color = Color(0xFFD1D5DB), fontSize = 12.sp)
                 if (pairedNow) {
-                    OutlinedButton(onClick = onUnpair, modifier = Modifier.fillMaxWidth()) {
-                        Text("Unpair PC", color = Color(0xFFF87171))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = onSendClipboardToPc,
+                            enabled = st.connected,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Send Clipboard to PC", fontSize = 12.sp)
+                        }
+                        OutlinedButton(onClick = onUnpair) {
+                            Text("Unpair", color = Color(0xFFF87171), fontSize = 12.sp)
+                        }
                     }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {

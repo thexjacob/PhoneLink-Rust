@@ -5,7 +5,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
 
 use crate::camera::{apply_rotation, is_vcam_registered, load_image_from_jpeg_bytes};
-use crate::phone::{norm_addr, ContactItem, PhoneState};
+use crate::phone::{full_photo_path, norm_addr, ContactItem, PhoneState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AppSettings {
@@ -13,6 +13,9 @@ pub struct AppSettings {
     pub quick_settings_pane: bool,
     pub follow_winrust_theme: bool,
     pub run_at_startup: bool,
+    pub minimize_to_tray: bool,
+    pub windows_notifs: bool,
+    pub auto_clipboard: bool,
 }
 
 impl Default for AppSettings {
@@ -22,6 +25,9 @@ impl Default for AppSettings {
             quick_settings_pane: false,
             follow_winrust_theme: true,
             run_at_startup: true,
+            minimize_to_tray: true,
+            windows_notifs: true,
+            auto_clipboard: true,
         }
     }
 }
@@ -47,6 +53,9 @@ impl AppSettings {
                         "quick_settings_pane" => s.quick_settings_pane = on,
                         "follow_winrust_theme" => s.follow_winrust_theme = on,
                         "run_at_startup" => s.run_at_startup = on,
+                        "minimize_to_tray" => s.minimize_to_tray = on,
+                        "windows_notifs" => s.windows_notifs = on,
+                        "auto_clipboard" => s.auto_clipboard = on,
                         _ => {}
                     }
                 }
@@ -57,11 +66,14 @@ impl AppSettings {
 
     pub fn save(&self) {
         let txt = format!(
-            "start_menu_pane={}\nquick_settings_pane={}\nfollow_winrust_theme={}\nrun_at_startup={}\n",
+            "start_menu_pane={}\nquick_settings_pane={}\nfollow_winrust_theme={}\nrun_at_startup={}\nminimize_to_tray={}\nwindows_notifs={}\nauto_clipboard={}\n",
             if self.start_menu_pane { 1 } else { 0 },
             if self.quick_settings_pane { 1 } else { 0 },
             if self.follow_winrust_theme { 1 } else { 0 },
             if self.run_at_startup { 1 } else { 0 },
+            if self.minimize_to_tray { 1 } else { 0 },
+            if self.windows_notifs { 1 } else { 0 },
+            if self.auto_clipboard { 1 } else { 0 },
         );
         let _ = std::fs::write(Self::path(), txt);
     }
@@ -136,6 +148,10 @@ pub enum ControlId {
     ContactCallBtn,
     ContactMsgBtn,
     PhotoTile(usize),
+    PhotoCloseBtn,
+    PhotoCopyBtn,
+    PhotoSaveBtn,
+    PhotoOpenExtBtn,
     // Camera Link controls
     CamToggle,
     CamSwitchLens,
@@ -149,6 +165,9 @@ pub enum ControlId {
     ToggleQuickPane,
     ToggleWinRustTheme,
     ToggleRunAtStartup,
+    ToggleMinimizeToTray,
+    ToggleWindowsNotifs,
+    ToggleAutoClipboard,
     // Side-pane specific
     OpenFullApp,
     Refresh,
@@ -329,6 +348,7 @@ pub struct UiState {
     pub show_dialpad: bool,
     pub call_number: String,
     pub selected_contact_idx: usize,
+    pub selected_photo_idx: Option<usize>,
     pub list_scroll: f32,
     pub chat_scroll: f32,
     pub toast: String,
@@ -362,6 +382,7 @@ impl UiState {
             show_dialpad: false,
             call_number: String::new(),
             selected_contact_idx: 0,
+            selected_photo_idx: None,
             list_scroll: 0.0,
             chat_scroll: 0.0,
             toast: String::new(),
@@ -598,20 +619,29 @@ impl UiState {
                 hits.push(HitRect { id: ControlId::ContactMsgBtn, x: cx + 8.0, y: 224.0, w: 104.0, h: 34.0 });
             }
             AppTab::Photos => {
-                // Full right area (middle + right merged for wide photo gallery!)
-                let gx = SIDE_W + 20.0;
-                let gw = (w - SIDE_W - 40.0).max(300.0);
-                let cols = 4usize;
-                let gap = 12.0;
-                let tw = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
-                let th = tw * 0.78;
-                for (i, _) in phone.photos.iter().enumerate() {
-                    let c = i % cols;
-                    let r = i / cols;
-                    let x = gx + c as f32 * (tw + gap);
-                    let y = 60.0 + r as f32 * (th + gap) - self.list_scroll;
-                    if y + th > 50.0 && y < h - 12.0 {
-                        hits.push(HitRect { id: ControlId::PhotoTile(i), x, y, w: tw, h: th });
+                if let Some(idx) = self.selected_photo_idx {
+                    if idx < phone.photos.len() {
+                        hits.push(HitRect { id: ControlId::PhotoCloseBtn, x: SIDE_W + 20.0, y: 14.0, w: 84.0, h: 32.0 });
+                        hits.push(HitRect { id: ControlId::PhotoCopyBtn, x: w - 284.0, y: 14.0, w: 84.0, h: 32.0 });
+                        hits.push(HitRect { id: ControlId::PhotoSaveBtn, x: w - 192.0, y: 14.0, w: 84.0, h: 32.0 });
+                        hits.push(HitRect { id: ControlId::PhotoOpenExtBtn, x: w - 100.0, y: 14.0, w: 80.0, h: 32.0 });
+                    }
+                } else {
+                    // Full right area (middle + right merged for wide photo gallery!)
+                    let gx = SIDE_W + 20.0;
+                    let gw = (w - SIDE_W - 40.0).max(300.0);
+                    let cols = 4usize;
+                    let gap = 12.0;
+                    let tw = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
+                    let th = tw * 0.78;
+                    for (i, _) in phone.photos.iter().enumerate() {
+                        let c = i % cols;
+                        let r = i / cols;
+                        let x = gx + c as f32 * (tw + gap);
+                        let y = 60.0 + r as f32 * (th + gap) - self.list_scroll;
+                        if y + th > 50.0 && y < h - 12.0 {
+                            hits.push(HitRect { id: ControlId::PhotoTile(i), x, y, w: tw, h: th });
+                        }
                     }
                 }
             }
@@ -628,11 +658,15 @@ impl UiState {
             AppTab::Settings => {
                 let sx = SIDE_W + 28.0;
                 let sw = (w - SIDE_W - 56.0).min(640.0).max(300.0);
-                hits.push(HitRect { id: ControlId::ToggleRunAtStartup, x: sx, y: 74.0, w: sw, h: 58.0 });
-                hits.push(HitRect { id: ControlId::ToggleStartPane, x: sx, y: 142.0, w: sw, h: 58.0 });
-                hits.push(HitRect { id: ControlId::ToggleQuickPane, x: sx, y: 210.0, w: sw, h: 58.0 });
-                hits.push(HitRect { id: ControlId::ToggleWinRustTheme, x: sx, y: 278.0, w: sw, h: 58.0 });
-                hits.push(HitRect { id: ControlId::PairPhone, x: sx + 16.0, y: 428.0, w: 210.0, h: 34.0 });
+                let sc = self.list_scroll;
+                hits.push(HitRect { id: ControlId::ToggleMinimizeToTray, x: sx, y: 74.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleWindowsNotifs, x: sx, y: 138.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleAutoClipboard, x: sx, y: 202.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleRunAtStartup, x: sx, y: 292.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleStartPane, x: sx, y: 356.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleQuickPane, x: sx, y: 420.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::ToggleWinRustTheme, x: sx, y: 484.0 - sc, w: sw, h: 56.0 });
+                hits.push(HitRect { id: ControlId::PairPhone, x: sx + 16.0, y: 632.0 - sc, w: 210.0, h: 34.0 });
             }
         }
 
@@ -1413,17 +1447,62 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         }
                     }
                     AppTab::Photos => {
-                        draw_text(g, &format!("Photos ({})", phone.photos.len()), 16.0, true, white, SIDE_W + 20.0, 16.0, 260.0, 28.0, false);
-                        if phone.photos.is_empty() {
-                            draw_text(g, "Syncing recent phone photos over Wi-Fi...", 13.0, false, dim, SIDE_W + 20.0, 64.0, 360.0, 24.0, false);
+                        if let Some(p) = ui.selected_photo_idx.and_then(|i| phone.photos.get(i)) {
+                            let full_path = full_photo_path(&p.name);
+                            let is_full = full_path.is_some();
+                            let display_path = full_path.as_ref().map(|fp| fp.to_string_lossy().into_owned()).unwrap_or_else(|| p.path.clone());
+
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::PhotoCloseBtn) {
+                                fill_round_rect(g, if ui.hover_id == Some(ControlId::PhotoCloseBtn) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 16.0);
+                                draw_text(g, "← Back", 12.5, true, white, r.x, r.y, r.w, r.h, true);
+                            }
+                            draw_text(g, &p.name, 13.5, true, white, SIDE_W + 114.0, 12.0, (w - SIDE_W - 410.0).max(120.0), 19.0, false);
+                            let badge = if is_full { "Full-Res Ready" } else { "Thumbnail • Fetching Full-Res..." };
+                            draw_text(g, badge, 11.0, false, if is_full { green } else { muted }, SIDE_W + 114.0, 31.0, 260.0, 16.0, false);
+
+                            for (id, glyph, lbl) in [
+                                (ControlId::PhotoCopyBtn, "\u{E8C8}", "Copy"),
+                                (ControlId::PhotoSaveBtn, "\u{E74E}", "Save"),
+                                (ControlId::PhotoOpenExtBtn, "\u{E8A7}", "Open"),
+                            ] {
+                                if let Some(r) = hits.iter().find(|h| h.id == id) {
+                                    fill_round_rect(g, if ui.hover_id == Some(id) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 16.0);
+                                    draw_glyph(g, glyph, 12.0, white, r.x + 10.0, r.y, 18.0, r.h);
+                                    draw_text(g, lbl, 12.0, true, white, r.x + 30.0, r.y, r.w - 34.0, r.h, false);
+                                }
+                            }
+
+                            let cx = SIDE_W + 20.0;
+                            let cy = 58.0;
+                            let cw = (w - SIDE_W - 40.0).max(260.0);
+                            let ch = (h - 78.0).max(200.0);
+                            fill_round_rect(g, argb(255, 14, 14, 17), cx, cy, cw, ch, 14.0);
+                            let img = ui.get_or_load_photo(&display_path);
+                            if !img.is_null() {
+                                let (mut iw, mut ih) = (0u32, 0u32);
+                                GdipGetImageWidth(img, &mut iw);
+                                GdipGetImageHeight(img, &mut ih);
+                                if iw > 0 && ih > 0 {
+                                    let sc = ((cw - 24.0) / iw as f32).min((ch - 24.0) / ih as f32);
+                                    let dw = iw as f32 * sc;
+                                    let dh = ih as f32 * sc;
+                                    draw_image_cover(g, img, cx + (cw - dw) * 0.5, cy + (ch - dh) * 0.5, dw, dh, 8.0);
+                                }
+                            }
+                            stroke_round_rect(g, border, 1.0, cx, cy, cw, ch, 14.0);
                         } else {
-                            for r in hits.iter() {
-                                if let ControlId::PhotoTile(i) = r.id {
-                                    if let Some(p) = phone.photos.get(i) {
-                                        fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 10.0);
-                                        let img = ui.get_or_load_photo(&p.path);
-                                        if !img.is_null() { draw_image_cover(g, img, r.x, r.y, r.w, r.h, 10.0); }
-                                        if ui.hover_id == Some(r.id) { stroke_round_rect(g, accent, 2.0, r.x, r.y, r.w, r.h, 10.0); }
+                            draw_text(g, &format!("Photos ({})", phone.photos.len()), 16.0, true, white, SIDE_W + 20.0, 16.0, 260.0, 28.0, false);
+                            if phone.photos.is_empty() {
+                                draw_text(g, "Syncing recent phone photos over Wi-Fi...", 13.0, false, dim, SIDE_W + 20.0, 64.0, 360.0, 24.0, false);
+                            } else {
+                                for r in hits.iter() {
+                                    if let ControlId::PhotoTile(i) = r.id {
+                                        if let Some(p) = phone.photos.get(i) {
+                                            fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 10.0);
+                                            let img = ui.get_or_load_photo(&p.path);
+                                            if !img.is_null() { draw_image_cover(g, img, r.x, r.y, r.w, r.h, 10.0); }
+                                            if ui.hover_id == Some(r.id) { stroke_round_rect(g, accent, 2.0, r.x, r.y, r.w, r.h, 10.0); }
+                                        }
                                     }
                                 }
                             }
@@ -1501,10 +1580,15 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                     AppTab::Settings => {
                         let sx = SIDE_W + 28.0;
                         let sw = (w - SIDE_W - 56.0).min(640.0).max(300.0);
-                        draw_text(g, "Settings", 18.0, true, white, sx, 18.0, 260.0, 28.0, false);
-                        draw_text(g, "Startup & WinRust Side Pane", 12.0, true, muted, sx, 50.0, 320.0, 18.0, false);
+                        let sc = ui.list_scroll;
+                        draw_text(g, "Settings", 18.0, true, white, sx, 18.0 - sc, 260.0, 28.0, false);
+                        draw_text(g, "Background & Two-Way Sync", 12.0, true, muted, sx, 50.0 - sc, 320.0, 18.0, false);
+                        draw_text(g, "Startup & WinRust Side Pane", 12.0, true, muted, sx, 268.0 - sc, 320.0, 18.0, false);
 
                         let rows = [
+                            (ControlId::ToggleMinimizeToTray, "Minimize to System Tray on Close", "Keep PhoneLink Rust running in the tray when you close the window", ui.settings.minimize_to_tray),
+                            (ControlId::ToggleWindowsNotifs, "Windows Notification Popups", "Show native Windows popups when new phone alerts or files arrive", ui.settings.windows_notifs),
+                            (ControlId::ToggleAutoClipboard, "Auto Two-Way Clipboard Sync", "Automatically sync copied text between your PC and paired Android phone", ui.settings.auto_clipboard),
                             (ControlId::ToggleRunAtStartup, "Run at Windows Startup", "Start PhoneLink Rust automatically in the background when you sign in", ui.settings.run_at_startup),
                             (ControlId::ToggleStartPane, "Start Menu Side Pane", "Show PhoneLink companion beside WinRust's Start Menu", ui.settings.start_menu_pane),
                             (ControlId::ToggleQuickPane, "Quick Settings Side Pane", "Show PhoneLink companion beside WinRust's Quick Settings panel", ui.settings.quick_settings_pane),
@@ -1512,10 +1596,11 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         ];
                         for (id, title, desc, on) in rows {
                             if let Some(r) = hits.iter().find(|h| h.id == id) {
+                                if r.y + r.h < 0.0 || r.y > h { continue; }
                                 fill_round_rect(g, if ui.hover_id == Some(id) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 12.0);
                                 stroke_round_rect(g, border, 1.0, r.x, r.y, r.w, r.h, 12.0);
-                                draw_text(g, title, 13.0, true, white, r.x + 16.0, r.y + 10.0, r.w - 90.0, 19.0, false);
-                                draw_text(g, desc, 11.5, false, muted, r.x + 16.0, r.y + 30.0, r.w - 90.0, 17.0, false);
+                                draw_text(g, title, 13.0, true, white, r.x + 16.0, r.y + 9.0, r.w - 90.0, 19.0, false);
+                                draw_text(g, desc, 11.5, false, muted, r.x + 16.0, r.y + 29.0, r.w - 90.0, 17.0, false);
                                 let tx = r.x + r.w - 58.0;
                                 let ty = r.y + (r.h - 24.0) * 0.5;
                                 fill_round_rect(g, if on { accent } else { argb(255, 62, 64, 70) }, tx, ty, 42.0, 24.0, 12.0);
@@ -1525,9 +1610,10 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         }
 
                         // Security & Pairing card
-                        draw_text(g, "Security & Privacy", 12.0, true, muted, sx, 354.0, 260.0, 18.0, false);
-                        fill_round_rect(g, card_bg, sx, 378.0, sw, 102.0, 12.0);
-                        stroke_round_rect(g, border, 1.0, sx, 378.0, sw, 102.0, 12.0);
+                        let sec_y = 558.0 - sc;
+                        draw_text(g, "Security & Privacy", 12.0, true, muted, sx, sec_y, 260.0, 18.0, false);
+                        fill_round_rect(g, card_bg, sx, sec_y + 24.0, sw, 102.0, 12.0);
+                        stroke_round_rect(g, border, 1.0, sx, sec_y + 24.0, sw, 102.0, 12.0);
                         let pstatus = if let Some(pin) = phone.active_pair_pin() {
                             format!("Pairing Open — Enter PIN {pin} on your phone")
                         } else if phone.pair_cfg.paired {
@@ -1535,9 +1621,9 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         } else {
                             "Not paired yet — generate a 6-digit PIN below".to_string()
                         };
-                        draw_text(g, &pstatus, 12.5, true, if phone.active_pair_pin().is_some() { argb(255, 255, 214, 102) } else { green }, sx + 16.0, 390.0, sw - 32.0, 20.0, false);
-                        draw_text(g, "Zero cloud accounts. All data stays strictly between your paired PC and phone.", 11.5, false, muted, sx + 16.0, 409.0, sw - 32.0, 16.0, false);
-                        if let Some(r) = hits.iter().rev().find(|h| h.id == ControlId::PairPhone && h.y > 200.0) {
+                        draw_text(g, &pstatus, 12.5, true, if phone.active_pair_pin().is_some() { argb(255, 255, 214, 102) } else { green }, sx + 16.0, sec_y + 36.0, sw - 32.0, 20.0, false);
+                        draw_text(g, "Zero cloud accounts. All data stays strictly between your paired PC and phone.", 11.5, false, muted, sx + 16.0, sec_y + 55.0, sw - 32.0, 16.0, false);
+                        if let Some(r) = hits.iter().rev().find(|h| h.id == ControlId::PairPhone && h.y > 200.0 - sc) {
                             fill_round_rect(g, if ui.hover_id == Some(ControlId::PairPhone) { sel_bg } else { accent }, r.x, r.y, r.w, r.h, 17.0);
                             draw_text(g, "Generate 6-Digit Pairing PIN", 12.0, true, white, r.x, r.y, r.w, r.h, true);
                         }

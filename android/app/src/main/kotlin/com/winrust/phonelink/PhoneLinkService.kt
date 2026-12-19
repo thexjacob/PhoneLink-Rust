@@ -28,6 +28,7 @@ import android.os.Vibrator
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.provider.Telephony
 import android.telephony.SmsManager
@@ -65,6 +66,140 @@ class PhoneLinkService : Service() {
         val status = MutableStateFlow(LinkUiStatus())
         @Volatile var manualPcIp: String = ""
         @Volatile var lastSeenIp: String = ""
+
+        fun activePcIp(): String = manualPcIp.trim().ifEmpty { lastSeenIp }
+
+        fun sendClipboardToPc(ctx: Context, text: String, onDone: (Boolean, String) -> Unit) {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) {
+                onDone(false, "Phone clipboard is empty")
+                return
+            }
+            val ip = activePcIp()
+            val key = PairStore.keyBytes(ctx)
+            if (ip.isEmpty() || key == null) {
+                onDone(false, "Not connected to paired PC")
+                return
+            }
+            Thread {
+                try {
+                    val enc = PhoneLinkCrypto.encrypt(key, trimmed.toByteArray(Charsets.UTF_8))
+                    val conn = (URL("http://$ip:$SYNC_PORT/pc_clip").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 2500
+                        readTimeout = 3000
+                        setRequestProperty("Content-Type", "application/octet-stream")
+                        setRequestProperty("X-PL-Enc", "1")
+                    }
+                    conn.outputStream.use { it.write(enc) }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code == 200) {
+                        status.value = status.value.copy(lastAction = "Sent clipboard to PC")
+                        onDone(true, "Copied to PC clipboard!")
+                    } else {
+                        onDone(false, "PC rejected clipboard ($code)")
+                    }
+                } catch (e: Throwable) {
+                    onDone(false, "Send error: ${e.message}")
+                }
+            }.start()
+        }
+
+        fun shareUrlToPc(ctx: Context, url: String, onDone: (Boolean, String) -> Unit) {
+            val ip = activePcIp()
+            val key = PairStore.keyBytes(ctx)
+            if (ip.isEmpty() || key == null) {
+                onDone(false, "Not connected to paired PC")
+                return
+            }
+            Thread {
+                try {
+                    val enc = PhoneLinkCrypto.encrypt(key, url.trim().toByteArray(Charsets.UTF_8))
+                    val conn = (URL("http://$ip:$SYNC_PORT/share_url").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 2500
+                        readTimeout = 3000
+                        setRequestProperty("Content-Type", "application/octet-stream")
+                        setRequestProperty("X-PL-Enc", "1")
+                    }
+                    conn.outputStream.use { it.write(enc) }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code == 200) {
+                        status.value = status.value.copy(lastAction = "Opened link on PC")
+                        onDone(true, "Opened link on PC!")
+                    } else {
+                        onDone(false, "PC rejected link ($code)")
+                    }
+                } catch (e: Throwable) {
+                    onDone(false, "Share error: ${e.message}")
+                }
+            }.start()
+        }
+
+        fun shareFileToPc(ctx: Context, uri: Uri, onDone: (Boolean, String) -> Unit) {
+            val ip = activePcIp()
+            val key = PairStore.keyBytes(ctx)
+            if (ip.isEmpty() || key == null) {
+                onDone(false, "Not connected to paired PC")
+                return
+            }
+            Thread {
+                try {
+                    var name = "shared_file.bin"
+                    ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cur ->
+                        if (cur.moveToFirst()) {
+                            cur.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
+                        }
+                    }
+                    val bytes = ctx.contentResolver.openInputStream(uri)?.use { inp ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(16384)
+                        var total = 0
+                        val limit = 30 * 1024 * 1024
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > limit) {
+                                onDone(false, "File too large (max 30 MB)")
+                                return@Thread
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    } ?: run {
+                        onDone(false, "Could not read shared file")
+                        return@Thread
+                    }
+                    val enc = PhoneLinkCrypto.encrypt(key, bytes)
+                    val encName = URLEncoder.encode(name, "UTF-8")
+                    val conn = (URL("http://$ip:$SYNC_PORT/pc_file?name=$encName").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 3000
+                        readTimeout = 20000
+                        setRequestProperty("Content-Type", "application/octet-stream")
+                        setRequestProperty("X-PL-Enc", "1")
+                        setRequestProperty("X-File-Name", encName)
+                    }
+                    conn.outputStream.use { it.write(enc) }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code == 200) {
+                        status.value = status.value.copy(lastAction = "Sent $name to PC")
+                        onDone(true, "Sent $name to PC!")
+                    } else {
+                        onDone(false, "PC rejected file ($code)")
+                    }
+                } catch (e: Throwable) {
+                    onDone(false, "File share error: ${e.message}")
+                }
+            }.start()
+        }
 
         fun pairWithPin(ctx: Context, pin: String, onDone: (Boolean, String) -> Unit) {
             val ip = manualPcIp.trim().ifEmpty { lastSeenIp }
@@ -613,6 +748,12 @@ class PhoneLinkService : Service() {
                 PhoneLinkNotificationListener.dismiss(key)
                 status.value = status.value.copy(lastAction = "Dismissed notification")
             }
+            cmd.startsWith("photo_full:") -> {
+                val targetName = cmd.removePrefix("photo_full:").trim()
+                if (targetName.isNotEmpty()) {
+                    uploadFullResPhoto(ip, port, targetName)
+                }
+            }
             cmd.startsWith("file:") -> {
                 val rawName = cmd.removePrefix("file:").trim()
                 val fname = File(rawName).name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifEmpty { "download.bin" }
@@ -633,6 +774,67 @@ class PhoneLinkService : Service() {
                 } catch (_: Throwable) {}
             }
         }
+    }
+
+    private fun uploadFullResPhoto(ip: String, port: Int, targetName: String) {
+        val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+        if (!hasPerm(perm)) return
+        val key = PairStore.keyBytes(this) ?: return
+        try {
+            var matchedUri: Uri? = null
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME),
+                null,
+                null,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { cur ->
+                var scanned = 0
+                while (cur.moveToNext() && scanned < 60) {
+                    val id = cur.getLong(0)
+                    val disp = cur.getString(1) ?: "photo_$id.jpg"
+                    val safeDisp = disp.replace(Regex("[^a-zA-Z0-9._ ()-]"), "_")
+                    if (disp == targetName || safeDisp == targetName) {
+                        matchedUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        break
+                    }
+                    scanned++
+                }
+            }
+            val uri = matchedUri ?: return
+            val rawBytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+            val payload = if (rawBytes.size > 10 * 1024 * 1024) {
+                val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return
+                val maxDim = 2560
+                val scale = maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
+                val scaled = if (scale < 1f) {
+                    Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
+                } else bmp
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                if (scaled !== bmp) scaled.recycle()
+                bmp.recycle()
+                out.toByteArray()
+            } else {
+                rawBytes
+            }
+            val enc = PhoneLinkCrypto.encrypt(key, payload)
+            val encName = URLEncoder.encode(targetName, "UTF-8")
+            val conn = (URL("http://$ip:$port/photo_full?name=$encName").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 3000
+                readTimeout = 15000
+                setRequestProperty("Content-Type", "application/octet-stream")
+                setRequestProperty("X-PL-Enc", "1")
+            }
+            conn.outputStream.use { it.write(enc) }
+            val code = conn.responseCode
+            conn.disconnect()
+            if (code == 200) {
+                status.value = status.value.copy(lastAction = "Sent full-res $targetName")
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun loadContactMap(): Map<String, String> {

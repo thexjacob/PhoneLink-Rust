@@ -148,6 +148,12 @@ pub struct PhoneState {
     pub pair_pin: String,
     pub pair_until: Option<Instant>,
     pub pair_attempts: u32,
+    pub phone_clip_seq: u64,
+    pub phone_clip_text: String,
+    pub incoming_event_seq: u64,
+    pub incoming_event_title: String,
+    pub incoming_event_body: String,
+    pub full_photo_seq: u64,
 }
 
 impl PhoneState {
@@ -192,6 +198,12 @@ impl PhoneState {
             pair_pin,
             pair_until,
             pair_attempts: 0,
+            phone_clip_seq: 0,
+            phone_clip_text: String::new(),
+            incoming_event_seq: 0,
+            incoming_event_title: String::new(),
+            incoming_event_body: String::new(),
+            full_photo_seq: 0,
         }
     }
 
@@ -270,6 +282,18 @@ impl PhoneState {
         out.push_str(&format!("camera_user_rot={}\n", self.camera_user_rot));
         out.push_str(&format!("pair_pin={}\n", self.active_pair_pin().unwrap_or("")));
         out.push_str(&format!("fresh={}\n", if self.wifi_is_fresh() { 1 } else { 0 }));
+        out.push_str(&format!("phone_clip_seq={}\n", self.phone_clip_seq));
+        if !self.phone_clip_text.is_empty() {
+            let esc = self.phone_clip_text.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "");
+            out.push_str(&format!("phone_clip={esc}\n"));
+        }
+        out.push_str(&format!("event_seq={}\n", self.incoming_event_seq));
+        if !self.incoming_event_title.is_empty() {
+            let t = self.incoming_event_title.replace(['\r', '\n', '\t'], " ");
+            let b = self.incoming_event_body.replace(['\r', '\n', '\t'], " ");
+            out.push_str(&format!("event={t}\t{b}\n"));
+        }
+        out.push_str(&format!("full_photo_seq={}\n", self.full_photo_seq));
         if !self.media.title.is_empty() {
             out.push_str(&format!(
                 "media={}\t{}\t{}\t{}\n",
@@ -320,6 +344,93 @@ pub fn photos_dir() -> PathBuf {
     let dir = base.join(r"Programs\PhoneLink Rust\photos");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+pub fn full_photos_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
+    let dir = base.join(r"Programs\PhoneLink Rust\photos_full");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn downloads_phonelink_dir() -> PathBuf {
+    let base = std::env::var("USERPROFILE").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
+    let dir = base.join(r"Downloads\PhoneLink");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut out: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')') { c } else { '_' })
+        .collect();
+    out = out.trim().trim_matches('.').to_string();
+    if out.is_empty() { "file.bin".to_string() } else { out }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unique_dest_path(dir: &PathBuf, safe_name: &str) -> PathBuf {
+    let candidate = dir.join(safe_name);
+    if !candidate.exists() { return candidate; }
+    let (stem, ext) = match safe_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (safe_name, String::new()),
+    };
+    for n in 1..1000u32 {
+        let p = dir.join(format!("{stem} ({n}){ext}"));
+        if !p.exists() { return p; }
+    }
+    dir.join(format!("{stem}_{}{ext}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)))
+}
+
+pub fn full_photo_path(name: &str) -> Option<PathBuf> {
+    let safe = sanitize_filename(name);
+    let p = full_photos_dir().join(&safe);
+    if p.is_file() { Some(p) } else { None }
+}
+
+fn open_safe_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) { return false; }
+    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) { return false; }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+    }
+    true
 }
 
 pub fn scan_cached_photos() -> Vec<PhotoItem> {
@@ -394,10 +505,23 @@ fn pull_local_daemon_state(state: &Arc<Mutex<PhoneState>>) -> bool {
     let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
     let body = String::from_utf8_lossy(&buf[pos + 4..]);
     let (mut ip, mut fresh, mut pin) = (String::new(), false, String::new());
+    let (mut pclip_seq, mut pclip_txt) = (0u64, String::new());
+    let (mut ev_seq, mut ev_title, mut ev_body) = (0u64, String::new(), String::new());
+    let mut fp_seq = 0u64;
     for l in body.lines() {
         if let Some(v) = l.strip_prefix("ip=") { ip = v.trim().to_string(); }
         else if let Some(v) = l.strip_prefix("fresh=") { fresh = v.trim() == "1"; }
         else if let Some(v) = l.strip_prefix("pair_pin=") { pin = v.trim().to_string(); }
+        else if let Some(v) = l.strip_prefix("phone_clip_seq=") { pclip_seq = v.trim().parse().unwrap_or(0); }
+        else if let Some(v) = l.strip_prefix("phone_clip=") { pclip_txt = v.replace("\\n", "\n").replace("\\\\", "\\"); }
+        else if let Some(v) = l.strip_prefix("event_seq=") { ev_seq = v.trim().parse().unwrap_or(0); }
+        else if let Some(v) = l.strip_prefix("event=") {
+            if let Some((t, b)) = v.split_once('\t') {
+                ev_title = t.to_string();
+                ev_body = b.to_string();
+            }
+        }
+        else if let Some(v) = l.strip_prefix("full_photo_seq=") { fp_seq = v.trim().parse().unwrap_or(0); }
     }
     if let Ok(mut s) = state.lock() {
         if !pin.is_empty() {
@@ -406,6 +530,18 @@ fn pull_local_daemon_state(state: &Arc<Mutex<PhoneState>>) -> bool {
         } else {
             s.pair_pin.clear();
             s.pair_until = None;
+        }
+        if pclip_seq > s.phone_clip_seq {
+            s.phone_clip_seq = pclip_seq;
+            s.phone_clip_text = pclip_txt;
+        }
+        if ev_seq > s.incoming_event_seq {
+            s.incoming_event_seq = ev_seq;
+            s.incoming_event_title = ev_title;
+            s.incoming_event_body = ev_body;
+        }
+        if fp_seq > s.full_photo_seq {
+            s.full_photo_seq = fp_seq;
         }
     }
     if fresh {
@@ -443,7 +579,8 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
     let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
-    let content_len: usize = header_str.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0).min(8 * 1024 * 1024);
+    let max_body = if path.starts_with("/pc_file") || path.starts_with("/photo_full") { 32 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+    let content_len: usize = header_str.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0).min(max_body);
     let mut body = raw[h_end..].to_vec();
     while body.len() < content_len {
         match stream.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => body.extend_from_slice(&chunk[..n]) }
@@ -568,13 +705,87 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-PL-Enc: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", enc_cmd.len());
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.write_all(&enc_cmd);
+    } else if method == "POST" && path == "/pc_clip" {
+        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        };
+        let txt = String::from_utf8_lossy(&plain).to_string();
+        if !txt.is_empty() {
+            if let Ok(mut s) = state.lock() {
+                s.phone_clip_text = txt.clone();
+                s.phone_clip_seq = s.phone_clip_seq.wrapping_add(1);
+                let preview: String = txt.chars().take(80).collect();
+                s.incoming_event_title = "Clipboard from Phone".into();
+                s.incoming_event_body = preview;
+                s.incoming_event_seq = s.incoming_event_seq.wrapping_add(1);
+            }
+            on_update();
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    } else if method == "POST" && path == "/share_url" {
+        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        };
+        let url = String::from_utf8_lossy(&plain).trim().to_string();
+        if open_safe_url(&url) {
+            if let Ok(mut s) = state.lock() {
+                s.incoming_event_title = "Opened Link from Phone".into();
+                s.incoming_event_body = url.chars().take(100).collect();
+                s.incoming_event_seq = s.incoming_event_seq.wrapping_add(1);
+            }
+            on_update();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+        } else {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nInvalid URL");
+        }
+    } else if method == "POST" && path.starts_with("/pc_file") {
+        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        };
+        let raw_name = {
+            let hdr = get_hdr("X-File-Name");
+            if !hdr.is_empty() { percent_decode(&hdr) }
+            else if let Some((_, q)) = path.split_once("name=") { percent_decode(q) }
+            else { "shared_file.bin".to_string() }
+        };
+        let safe_name = sanitize_filename(&raw_name);
+        let dest = unique_dest_path(&downloads_phonelink_dir(), &safe_name);
+        if !plain.is_empty() && std::fs::write(&dest, &plain).is_ok() {
+            let saved_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or(&safe_name).to_string();
+            if let Ok(mut s) = state.lock() {
+                s.incoming_event_title = "File Received from Phone".into();
+                s.incoming_event_body = format!("Saved {saved_name} to Downloads\\PhoneLink");
+                s.incoming_event_seq = s.incoming_event_seq.wrapping_add(1);
+            }
+            on_update();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+        } else {
+            let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    } else if method == "POST" && path.starts_with("/photo_full") {
+        let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        };
+        let raw_name = path.split_once("name=").map(|(_, v)| percent_decode(v)).unwrap_or_else(|| "photo.jpg".into());
+        let safe_name = sanitize_filename(&raw_name);
+        if !plain.is_empty() && std::fs::write(full_photos_dir().join(&safe_name), &plain).is_ok() {
+            if let Ok(mut s) = state.lock() {
+                s.full_photo_seq = s.full_photo_seq.wrapping_add(1);
+            }
+            on_update();
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
     } else if method == "POST" && path.starts_with("/photo") {
         let Some(plain) = aes_gcm_decrypt(&pair_key, &body) else {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
-        let raw_name = path.split_once("name=").map(|(_, v)| v).unwrap_or("photo.jpg");
-        let safe_name: String = raw_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' }).collect();
+        let raw_name = path.split_once("name=").map(|(_, v)| percent_decode(v)).unwrap_or_else(|| "photo.jpg".into());
+        let safe_name = sanitize_filename(&raw_name);
         if !plain.is_empty() && !safe_name.is_empty() && std::fs::write(photos_dir().join(&safe_name), &plain).is_ok() {
             if let Ok(mut s) = state.lock() { s.photos = scan_cached_photos(); }
             on_update();
@@ -1057,4 +1268,24 @@ pub fn action_camera_snapshot(state: &Arc<Mutex<PhoneState>>) -> String {
         return format!("Saved {}", dest.file_name().unwrap_or_default().to_string_lossy());
     }
     "Failed to save snapshot".into()
+}
+
+pub fn action_fetch_full_photo(state: &Arc<Mutex<PhoneState>>, name: &str) -> String {
+    if name.trim().is_empty() { return "No photo selected".into(); }
+    if full_photo_path(name).is_some() { return "Full-res photo ready".into(); }
+    if queue_wifi_cmd(state, format!("photo_full:{name}")) {
+        return "Fetching full-res photo...".into();
+    }
+    "Connect phone over Wi-Fi for full-res".into()
+}
+
+pub fn action_save_photo_to_pc(name: &str, thumb_path: &str) -> String {
+    let src = full_photo_path(name).unwrap_or_else(|| PathBuf::from(thumb_path));
+    let safe_name = sanitize_filename(name);
+    let dest = unique_dest_path(&downloads_phonelink_dir(), &safe_name);
+    if std::fs::copy(&src, &dest).is_ok() {
+        let saved = dest.file_name().and_then(|n| n.to_str()).unwrap_or(&safe_name);
+        return format!("Saved {saved} to Downloads\\PhoneLink");
+    }
+    "Failed to save photo".into()
 }
