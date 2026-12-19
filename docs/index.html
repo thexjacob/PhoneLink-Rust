@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PhoneLink Rust — Ultra-Lightweight Native Phone Link for Windows</title>
+  <style>
+    :root {
+      --bg: #121216;
+      --surface: #1b1b22;
+      --border: #2c2c38;
+      --text: #f4f4f8;
+      --muted: #a1a4b5;
+      --orange: #ff7210;
+      --blue: #3b82f6;
+      --green: #4ade80;
+      --gold: #f5b424;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top center, #1d1e2b 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 56px 24px 80px; }
+    .hero { text-align: center; margin-bottom: 56px; }
+    .hero img {
+      width: 112px; height: 112px; border-radius: 24px;
+      box-shadow: 0 18px 48px rgba(255, 114, 16, 0.25);
+      margin-bottom: 22px;
+    }
+    .hero h1 { font-size: 2.8rem; font-weight: 800; letter-spacing: -0.03em; margin-bottom: 12px; }
+    .hero p { font-size: 1.15rem; color: var(--muted); max-width: 680px; margin: 0 auto 28px; }
+    .cta { display: inline-flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+    .btn {
+      display: inline-block; padding: 12px 24px; border-radius: 10px;
+      font-weight: 600; text-decoration: none; font-size: 0.98rem; transition: transform 0.15s;
+    }
+    .btn:hover { transform: translateY(-2px); }
+    .btn-primary { background: var(--orange); color: #fff; }
+    .btn-secondary { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 28px; margin-bottom: 28px;
+    }
+    h2 { font-size: 1.5rem; margin-bottom: 14px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); margin-bottom: 22px; font-size: 0.96rem; }
+
+    .bars { display: flex; flex-direction: column; gap: 18px; margin-bottom: 24px; }
+    .bar-row { display: flex; flex-direction: column; gap: 6px; }
+    .bar-label { display: flex; justify-content: space-between; font-size: 0.95rem; font-weight: 600; }
+    .bar-track { background: #101014; height: 22px; border-radius: 11px; overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; border-radius: 11px; }
+    .bar-win { width: 100%; background: linear-gradient(90deg, #ef4444, #f97316); }
+    .bar-rust { width: 4.6%; min-width: 14px; background: linear-gradient(90deg, var(--green), var(--blue)); }
+    .bar-rust-priv { width: 1.6%; min-width: 10px; background: linear-gradient(90deg, var(--green), #22d3ee); }
+
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }
+    .stat { background: #14141a; border: 1px solid var(--border); border-radius: 12px; padding: 18px; text-align: center; }
+    .stat-num { font-size: 2rem; font-weight: 800; color: var(--green); }
+    .stat-num.orange { color: var(--orange); }
+    .stat-num.gold { color: var(--gold); }
+    .stat-desc { color: var(--muted); font-size: 0.88rem; margin-top: 4px; }
+
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; }
+    .feat { background: #14141a; border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    .feat h3 { font-size: 1.05rem; margin-bottom: 6px; color: var(--text); }
+    .feat p { font-size: 0.9rem; color: var(--muted); }
+
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.92rem; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr.highlight td { color: var(--green); font-weight: 700; }
+    footer { text-align: center; color: var(--muted); font-size: 0.85rem; margin-top: 48px; }
+    footer a { color: var(--orange); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <img src="assets/icon.jpg" alt="PhoneLink Rust Icon" />
+      <h1>PhoneLink Rust</h1>
+      <p>A blazing-fast native Rust replacement for Windows Phone Link — complete with an automatic same-Wi-Fi Android Companion app and a WinRust Start Menu side-pane mod.</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="https://github.com/thexjacob/PhoneLink-Rust">View on GitHub</a>
+        <a class="btn btn-secondary" href="#benchmark">See RAM Benchmark</a>
+      </div>
+    </section>
+
+    <section class="card" id="benchmark">
+      <h2>RAM Savings vs. Windows Phone Link</h2>
+      <p class="sub">Measured live on Windows 11 with both apps running and synced to the same Android device:</p>
+
+      <div class="bars">
+        <div class="bar-row">
+          <div class="bar-label">
+            <span>Windows Phone Link (PhoneExperienceHost + CrossDevice) — Working Set</span>
+            <span>559.6 MB</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill bar-win"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">
+            <span>PhoneLink Rust — Working Set</span>
+            <span style="color: var(--green);">25.6 MB (~22× less)</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill bar-rust"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">
+            <span>Windows Phone Link — Private RAM</span>
+            <span>346.7 MB</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill bar-win"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">
+            <span>PhoneLink Rust — Private RAM</span>
+            <span style="color: var(--green);">5.4 MB (~64× less)</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill bar-rust-priv"></div></div>
+        </div>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-num">64×</div>
+          <div class="stat-desc">Less Private RAM (5.4 MB vs 346.7 MB)</div>
+        </div>
+        <div class="stat">
+          <div class="stat-num orange">22×</div>
+          <div class="stat-desc">Less Working Set (25.6 MB vs 559.6 MB)</div>
+        </div>
+        <div class="stat">
+          <div class="stat-num gold">~530 KB</div>
+          <div class="stat-desc">Native Rust + Win32/GDI+ Binary</div>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Process</th><th class="num">Working Set</th><th class="num">Private RAM</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>PhoneExperienceHost</td><td class="num">345.5 MB</td><td class="num">255.0 MB</td></tr>
+          <tr><td>CrossDeviceService</td><td class="num">174.1 MB</td><td class="num">60.9 MB</td></tr>
+          <tr><td>CrossDeviceResume</td><td class="num">40.0 MB</td><td class="num">30.7 MB</td></tr>
+          <tr><td><strong>Windows Phone Link Total</strong></td><td class="num"><strong>559.6 MB</strong></td><td class="num"><strong>346.7 MB</strong></td></tr>
+          <tr class="highlight"><td>PhoneLink Rust (phonelink-rust.exe)</td><td class="num">25.6 MB</td><td class="num">5.4 MB</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Features</h2>
+      <div class="grid">
+        <div class="feat">
+          <h3>Automatic Wi-Fi Discovery</h3>
+          <p>UDP LAN beacon auto-connects your Android phone whenever both devices share the same Wi-Fi network — zero manual IP setup.</p>
+        </div>
+        <div class="feat">
+          <h3>Full SMS Conversations</h3>
+          <p>Split-pane Windows Phone Link layout with search, contact avatars, dynamic multi-line chat bubbles, and instant SMS replies.</p>
+        </div>
+        <div class="feat">
+          <h3>Calls &amp; Recent Photos</h3>
+          <p>Browse recent call logs, dial directly from your PC, and view synced camera thumbnails from your phone.</p>
+        </div>
+        <div class="feat">
+          <h3>Live Notifications &amp; Dismiss</h3>
+          <p>Mirror Android notifications in real time and dismiss them directly on your phone with one click.</p>
+        </div>
+        <div class="feat">
+          <h3>WinRust Start Menu Side Pane</h3>
+          <p>Includes a WinRust mod that snaps a matching dark-glass companion pane beside WinRust's Start Menu whenever Start opens.</p>
+        </div>
+        <div class="feat">
+          <h3>Quick Tools &amp; File Drop</h3>
+          <p>Ring / Find My Phone, send PC clipboard to phone, capture screenshots, and drag-and-drop files straight to Downloads.</p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      Built with Rust + Win32/GDI+ and Android Jetpack Compose • <a href="https://github.com/thexjacob/PhoneLink-Rust">github.com/thexjacob/PhoneLink-Rust</a>
+    </footer>
+  </div>
+</body>
+</html>
