@@ -176,6 +176,15 @@ impl App {
 
     fn snap_to_winrust_start(&mut self) {
         unsafe {
+            let cfg = AppSettings::load();
+            self.ui.settings = cfg;
+            if !cfg.start_menu_pane && !cfg.quick_settings_pane {
+                if self.pane_visible {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                    self.pane_visible = false;
+                }
+                return;
+            }
             let cls = wide_null("topbar_fly");
             let mut show = false;
             let mut src_rc: RECT = zeroed();
@@ -187,9 +196,11 @@ impl App {
                 if IsWindowVisible(hw) != 0 && GetWindowRect(hw, &mut src_rc) != 0 {
                     let dpi = GetDpiForWindow(hw);
                     let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
-                    let w = src_rc.right - src_rc.left;
-                    let h = src_rc.bottom - src_rc.top;
-                    if w >= (400.0 * scale) as i32 && h >= (340.0 * scale) as i32 {
+                    let lw = (src_rc.right - src_rc.left) as f32 / scale;
+                    let lh = (src_rc.bottom - src_rc.top) as f32 / scale;
+                    let is_start = lw >= 470.0 && lh >= 340.0;
+                    let is_quick = lw >= 350.0 && lw < 470.0 && lh >= 280.0;
+                    if (is_start && cfg.start_menu_pane) || (is_quick && cfg.quick_settings_pane) {
                         show = true;
                         self.ui.dpi_scale = scale;
                         break;
@@ -240,6 +251,7 @@ impl App {
             ControlId::TabContacts => { self.ui.active_tab = AppTab::Contacts; self.ui.list_scroll = 0.0; }
             ControlId::TabPhotos => { self.ui.active_tab = AppTab::Photos; self.ui.list_scroll = 0.0; }
             ControlId::TabCamera => { self.ui.active_tab = AppTab::Camera; self.ui.list_scroll = 0.0; }
+            ControlId::TabSettings => { self.ui.active_tab = AppTab::Settings; self.ui.list_scroll = 0.0; self.ui.settings = AppSettings::load(); }
 
             // 2x3 Quick Control Tiles
             ControlId::TileDnd => { self.ui.toast = action_toggle_dnd(&self.phone); }
@@ -394,6 +406,21 @@ impl App {
                 self.ui.toast = "Copied MJPEG stream URL!".into();
             }
             ControlId::PairPhone => { self.ui.toast = action_start_pairing(&self.phone); }
+            ControlId::ToggleStartPane => {
+                self.ui.settings.start_menu_pane = !self.ui.settings.start_menu_pane;
+                self.ui.settings.save();
+                self.ui.toast = if self.ui.settings.start_menu_pane { "Start Menu side pane: On".into() } else { "Start Menu side pane: Off".into() };
+            }
+            ControlId::ToggleQuickPane => {
+                self.ui.settings.quick_settings_pane = !self.ui.settings.quick_settings_pane;
+                self.ui.settings.save();
+                self.ui.toast = if self.ui.settings.quick_settings_pane { "Quick Settings side pane: On".into() } else { "Quick Settings side pane: Off".into() };
+            }
+            ControlId::ToggleWinRustTheme => {
+                self.ui.settings.follow_winrust_theme = !self.ui.settings.follow_winrust_theme;
+                self.ui.settings.save();
+                self.ui.toast = if self.ui.settings.follow_winrust_theme { "Side pane follows WinRust theme".into() } else { "Side pane uses PhoneLink dark theme".into() };
+            }
 
             // Side-pane specific
             ControlId::Refresh => { self.ui.toast = "Refreshing...".into(); self.trigger_poll(); }

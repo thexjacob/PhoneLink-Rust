@@ -8,6 +8,62 @@ use crate::camera::{apply_rotation, is_vcam_registered, load_image_from_jpeg_byt
 use crate::phone::{norm_addr, ContactItem, PhoneState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AppSettings {
+    pub start_menu_pane: bool,
+    pub quick_settings_pane: bool,
+    pub follow_winrust_theme: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            start_menu_pane: true,
+            quick_settings_pane: false,
+            follow_winrust_theme: true,
+        }
+    }
+}
+
+impl AppSettings {
+    fn path() -> std::path::PathBuf {
+        let base = std::env::var("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let dir = base.join(r"Programs\PhoneLink Rust");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("settings.txt")
+    }
+
+    pub fn load() -> Self {
+        let mut s = Self::default();
+        if let std::result::Result::Ok(txt) = std::fs::read_to_string(Self::path()) {
+            for line in txt.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    let on = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true");
+                    match k.trim() {
+                        "start_menu_pane" => s.start_menu_pane = on,
+                        "quick_settings_pane" => s.quick_settings_pane = on,
+                        "follow_winrust_theme" => s.follow_winrust_theme = on,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let txt = format!(
+            "start_menu_pane={}\nquick_settings_pane={}\nfollow_winrust_theme={}\n",
+            if self.start_menu_pane { 1 } else { 0 },
+            if self.quick_settings_pane { 1 } else { 0 },
+            if self.follow_winrust_theme { 1 } else { 0 },
+        );
+        let _ = std::fs::write(Self::path(), txt);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppTab {
     Notifications,
     Messages,
@@ -15,6 +71,7 @@ pub enum AppTab {
     Contacts,
     Photos,
     Camera,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +93,7 @@ pub enum ControlId {
     TabContacts,
     TabPhotos,
     TabCamera,
+    TabSettings,
     // Sidebar 2x3 quick tiles
     TileDnd,
     TileRinger,
@@ -82,6 +140,10 @@ pub enum ControlId {
     CamSnapshot,
     CamCopyUrl,
     PairPhone,
+    // Settings toggles
+    ToggleStartPane,
+    ToggleQuickPane,
+    ToggleWinRustTheme,
     // Side-pane specific
     OpenFullApp,
     Refresh,
@@ -247,6 +309,7 @@ pub struct UiState {
     pub phys_height: i32,
     pub dpi_scale: f32,
     pub pane_mode: bool,
+    pub settings: AppSettings,
     pub winrust_theme: WinRustTheme,
     pub active_tab: AppTab,
     pub hover_id: Option<ControlId>,
@@ -279,6 +342,7 @@ impl UiState {
             phys_height: if pane_mode { 640 } else { 700 },
             dpi_scale: 1.0,
             pane_mode,
+            settings: AppSettings::load(),
             winrust_theme: WinRustTheme::load(),
             active_tab: AppTab::Messages,
             hover_id: None,
@@ -414,7 +478,7 @@ impl UiState {
         }
 
         // 2. Left Sidebar: Nav items
-        let nav_y0 = tile_y0 + 3.0 * (tile_h + 8.0) + 14.0;
+        let nav_y0 = tile_y0 + 3.0 * (tile_h + 8.0) + 10.0;
         let nav_items = [
             ControlId::TabNotifications,
             ControlId::TabMessages,
@@ -422,9 +486,10 @@ impl UiState {
             ControlId::TabContacts,
             ControlId::TabPhotos,
             ControlId::TabCamera,
+            ControlId::TabSettings,
         ];
         for (i, id) in nav_items.iter().enumerate() {
-            hits.push(HitRect { id: *id, x: 10.0, y: nav_y0 + i as f32 * 33.0, w: SIDE_W - 20.0, h: 30.0 });
+            hits.push(HitRect { id: *id, x: 10.0, y: nav_y0 + i as f32 * 31.0, w: SIDE_W - 20.0, h: 28.0 });
         }
 
         // 3. Left Sidebar: Compact Bottom Now Playing card (inline controls on right)
@@ -554,6 +619,14 @@ impl UiState {
                 hits.push(HitRect { id: ControlId::CamToggleTorch, x: cx + 80.0, y: by, w: 94.0, h: 36.0 });
                 hits.push(HitRect { id: ControlId::CamSnapshot, x: cx + 182.0, y: by, w: 102.0, h: 36.0 });
                 hits.push(HitRect { id: ControlId::CamCopyUrl, x: cx - 150.0, y: by + 46.0, w: 300.0, h: 28.0 });
+            }
+            AppTab::Settings => {
+                let sx = SIDE_W + 28.0;
+                let sw = (w - SIDE_W - 56.0).min(640.0).max(300.0);
+                hits.push(HitRect { id: ControlId::ToggleStartPane, x: sx, y: 74.0, w: sw, h: 58.0 });
+                hits.push(HitRect { id: ControlId::ToggleQuickPane, x: sx, y: 142.0, w: sw, h: 58.0 });
+                hits.push(HitRect { id: ControlId::ToggleWinRustTheme, x: sx, y: 210.0, w: sw, h: 58.0 });
+                hits.push(HitRect { id: ControlId::PairPhone, x: sx + 16.0, y: 360.0, w: 210.0, h: 34.0 });
             }
         }
 
@@ -812,8 +885,23 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
             let hits = ui.layout_hits(phone);
 
             if ui.pane_mode {
-                // === WINRUST START MENU SIDE PANE (Follows live WinRust theme!) ===
-                let th = ui.winrust_theme;
+                // === WINRUST START MENU SIDE PANE (Follows live WinRust theme when enabled!) ===
+                let th = if ui.settings.follow_winrust_theme {
+                    ui.winrust_theme
+                } else {
+                    WinRustTheme {
+                        bg: argb(255, 29, 34, 43),
+                        line: argb(255, 54, 62, 76),
+                        hover: argb(255, 39, 46, 57),
+                        active: argb(255, 50, 58, 72),
+                        accent: argb(255, 10, 132, 255),
+                        text: argb(255, 245, 245, 247),
+                        dim: argb(255, 152, 158, 172),
+                        square: false,
+                        light: false,
+                        glass: true,
+                    }
+                };
                 let r_outer = if th.square { 0.5 } else { 14.0 };
                 let r_card = if th.square { 0.5 } else { 10.0 };
                 let r_btn = if th.square { 0.5 } else { 9.0 };
@@ -974,6 +1062,7 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                     (ControlId::TabContacts, AppTab::Contacts, "\u{E77B}", "Contacts", phone.contacts.len()),
                     (ControlId::TabPhotos, AppTab::Photos, "\u{EB9F}", "Photos", phone.photos.len()),
                     (ControlId::TabCamera, AppTab::Camera, "\u{E722}", "Camera Link", if phone.camera_active { 1 } else { 0 }),
+                    (ControlId::TabSettings, AppTab::Settings, "\u{E713}", "Settings", 0),
                 ];
                 for (id, tab, glyph, label, count) in nav_meta {
                     if let Some(r) = hits.iter().find(|h| h.id == id) {
@@ -1016,7 +1105,7 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                 }
 
                 // Column 2 & 3 Backgrounds
-                if ui.active_tab == AppTab::Photos || ui.active_tab == AppTab::Camera {
+                if ui.active_tab == AppTab::Photos || ui.active_tab == AppTab::Camera || ui.active_tab == AppTab::Settings {
                     fill_rect(g, detail_bg, SIDE_W, 0.0, w - SIDE_W, h);
                 } else {
                     fill_rect(g, list_bg, SIDE_W, 0.0, LIST_W, h);
@@ -1401,6 +1490,50 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         if let Some(r) = hits.iter().find(|h| h.id == ControlId::CamCopyUrl) {
                             fill_round_rect(g, if ui.hover_id == Some(ControlId::CamCopyUrl) { sel_bg } else { argb(255, 28, 28, 32) }, r.x, r.y, r.w, r.h, 14.0);
                             draw_text(g, "OBS / Browser URL: http://127.0.0.1:41717/camera.mjpeg", 11.0, false, muted, r.x, r.y, r.w, r.h, true);
+                        }
+                    }
+                    AppTab::Settings => {
+                        let sx = SIDE_W + 28.0;
+                        let sw = (w - SIDE_W - 56.0).min(640.0).max(300.0);
+                        draw_text(g, "Settings", 18.0, true, white, sx, 18.0, 260.0, 28.0, false);
+                        draw_text(g, "WinRust Side Pane", 12.0, true, muted, sx, 50.0, 260.0, 18.0, false);
+
+                        let rows = [
+                            (ControlId::ToggleStartPane, "Start Menu Side Pane", "Show PhoneLink companion beside WinRust's Start Menu", ui.settings.start_menu_pane),
+                            (ControlId::ToggleQuickPane, "Quick Settings Side Pane", "Show PhoneLink companion beside WinRust's Quick Settings panel", ui.settings.quick_settings_pane),
+                            (ControlId::ToggleWinRustTheme, "Follow WinRust Theme", "Automatically match WinRust's active colors and corner style", ui.settings.follow_winrust_theme),
+                        ];
+                        for (id, title, desc, on) in rows {
+                            if let Some(r) = hits.iter().find(|h| h.id == id) {
+                                fill_round_rect(g, if ui.hover_id == Some(id) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 12.0);
+                                stroke_round_rect(g, border, 1.0, r.x, r.y, r.w, r.h, 12.0);
+                                draw_text(g, title, 13.0, true, white, r.x + 16.0, r.y + 10.0, r.w - 90.0, 19.0, false);
+                                draw_text(g, desc, 11.5, false, muted, r.x + 16.0, r.y + 30.0, r.w - 90.0, 17.0, false);
+                                // Toggle switch pill
+                                let tx = r.x + r.w - 58.0;
+                                let ty = r.y + (r.h - 24.0) * 0.5;
+                                fill_round_rect(g, if on { accent } else { argb(255, 62, 64, 70) }, tx, ty, 42.0, 24.0, 12.0);
+                                let kx = if on { tx + 21.0 } else { tx + 3.0 };
+                                fill_ellipse(g, white, kx, ty + 3.0, 18.0, 18.0);
+                            }
+                        }
+
+                        // Security & Pairing card
+                        draw_text(g, "Security & Privacy", 12.0, true, muted, sx, 286.0, 260.0, 18.0, false);
+                        fill_round_rect(g, card_bg, sx, 310.0, sw, 102.0, 12.0);
+                        stroke_round_rect(g, border, 1.0, sx, 310.0, sw, 102.0, 12.0);
+                        let pstatus = if let Some(pin) = phone.active_pair_pin() {
+                            format!("Pairing Open — Enter PIN {pin} on your phone")
+                        } else if phone.pair_cfg.paired {
+                            format!("Paired & Encrypted (AES-256-GCM) • PC ID: {}", phone.pair_cfg.pc_id)
+                        } else {
+                            "Not paired yet — generate a 6-digit PIN below".to_string()
+                        };
+                        draw_text(g, &pstatus, 12.5, true, if phone.active_pair_pin().is_some() { argb(255, 255, 214, 102) } else { green }, sx + 16.0, 322.0, sw - 32.0, 20.0, false);
+                        draw_text(g, "Zero cloud accounts. All data stays strictly between your paired PC and phone.", 11.5, false, muted, sx + 16.0, 341.0, sw - 32.0, 16.0, false);
+                        if let Some(r) = hits.iter().rev().find(|h| h.id == ControlId::PairPhone && h.y > 200.0) {
+                            fill_round_rect(g, if ui.hover_id == Some(ControlId::PairPhone) { sel_bg } else { accent }, r.x, r.y, r.w, r.h, 17.0);
+                            draw_text(g, "Generate 6-Digit Pairing PIN", 12.0, true, white, r.x, r.y, r.w, r.h, true);
                         }
                     }
                 }
