@@ -29,8 +29,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -102,6 +104,11 @@ class MainActivity : ComponentActivity() {
                             refreshTick.intValue++
                         },
                         isPaired = { PairStore.isPaired(this) },
+                        runAtStartup = { PairStore.runAtStartup(this) },
+                        onToggleRunAtStartup = { on ->
+                            PairStore.setRunAtStartup(this, on)
+                            refreshTick.intValue++
+                        },
                     )
                 }
             }
@@ -170,6 +177,8 @@ private fun CompanionScreen(
     onPairPin: (String) -> Unit,
     onUnpair: () -> Unit,
     isPaired: () -> Boolean,
+    runAtStartup: () -> Boolean,
+    onToggleRunAtStartup: (Boolean) -> Unit,
 ) {
     val _t = permTick
     val st by PhoneLinkService.status.collectAsState()
@@ -238,6 +247,29 @@ private fun CompanionScreen(
         }
 
         // Live permission checklist
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E24)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Run at startup", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Auto-start Wi-Fi link when phone boots", color = Color(0xFF9CA3AF), fontSize = 12.sp)
+                }
+                Switch(
+                    checked = runAtStartup(),
+                    onCheckedChange = onToggleRunAtStartup,
+                )
+            }
+        }
+
         Card(
             colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E24)),
             shape = RoundedCornerShape(14.dp),

@@ -53,6 +53,17 @@ object PairStore {
     private const val PREF = "phonelink_pair"
     private const val K_ID = "pc_id"
     private const val K_KEY = "pc_key"
+    private const val K_STARTUP = "run_at_startup"
+
+    fun runAtStartup(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean(K_STARTUP, true)
+
+    fun setRunAtStartup(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(K_STARTUP, enabled)
+            .apply()
+    }
 
     fun pcId(ctx: Context): String =
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString(K_ID, "").orEmpty()
