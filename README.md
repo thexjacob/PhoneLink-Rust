@@ -10,8 +10,8 @@
 
 <p align="center">
   <a href="https://thexjacob.github.io/PhoneLink-Rust/">Live Project Page</a> •
-  <a href="https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Rust-Setup-v1.0.0.exe">Download Windows Installer (.exe)</a> •
-  <a href="https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Companion-v1.0.0.apk">Download Android APK (.apk)</a> •
+  <a href="https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Rust-Setup-v1.1.0.exe">Download Windows Installer v1.1.0 (.exe)</a> •
+  <a href="https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Companion-v1.1.0.apk">Download Android APK v1.1.0 (.apk)</a> •
   <a href="#ram-usage-vs-windows-phone-link">RAM Benchmark</a>
 </p>
 
@@ -26,8 +26,8 @@
 
 ## Quick Download & Install
 
-1. **Windows PC:** Download and run [**PhoneLink-Rust-Setup-v1.0.0.exe**](https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Rust-Setup-v1.0.0.exe) (~1 MB, no admin required). It installs `phonelink-rust.exe`, creates Start Menu & Desktop shortcuts, enables the theme-synced WinRust Start Menu side pane, and launches automatically.
-2. **Android Phone:** Download and install [**PhoneLink-Companion-v1.0.0.apk**](https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Companion-v1.0.0.apk), grant SMS / Calls / Contacts / Photos & Notification access, and it will auto-connect whenever both devices are on the same Wi-Fi network.
+1. **Windows PC:** Download and run [**PhoneLink-Rust-Setup-v1.1.0.exe**](https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Rust-Setup-v1.1.0.exe) (~1.3 MB, no admin required). It installs `phonelink-rust.exe`, registers the `PhoneLink Rust Camera` Virtual Webcam, creates Start Menu & Desktop shortcuts, enables the theme-synced WinRust Start Menu side pane, and launches automatically.
+2. **Android Phone:** Download and install [**PhoneLink-Companion-v1.1.0.apk**](https://github.com/thexjacob/PhoneLink-Rust/releases/latest/download/PhoneLink-Companion-v1.1.0.apk), grant SMS / Calls / Contacts / Photos / Camera & Notification access, enter the 6-digit Pairing PIN shown on your PC once, and it will auto-connect with AES-256-GCM encryption whenever both devices share Wi-Fi.
 
 ---
 
