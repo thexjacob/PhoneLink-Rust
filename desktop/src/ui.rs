@@ -91,6 +91,144 @@ impl HitRect {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WinRustTheme {
+    pub bg: u32,
+    pub line: u32,
+    pub hover: u32,
+    pub active: u32,
+    pub accent: u32,
+    pub text: u32,
+    pub dim: u32,
+    pub square: bool,
+    pub light: bool,
+    pub glass: bool,
+}
+
+impl WinRustTheme {
+    pub fn load() -> Self {
+        let dir = std::env::var_os("ProgramData")
+            .map(|p| std::path::PathBuf::from(p).join("WinRust"));
+        let read = |name: &str| -> String {
+            dir.as_ref()
+                .and_then(|d| std::fs::read_to_string(d.join(name)).ok())
+                .unwrap_or_default()
+        };
+
+        let style_raw = read("style.txt").trim().to_ascii_lowercase();
+        let glass_txt = read("glass.txt");
+        let mut mac_light = false;
+        for line in glass_txt.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("appearance") && v.trim() == "2" {
+                    mac_light = true;
+                }
+            }
+        }
+
+        let c = |r: u8, g: u8, b: u8| argb(255, r, g, b);
+        let mut t = match style_raw.as_str() {
+            "terminal" => Self {
+                bg: c(8, 11, 9), line: c(30, 48, 35), hover: c(16, 28, 20), active: c(22, 38, 27),
+                accent: c(74, 222, 128), text: c(204, 232, 212), dim: c(98, 132, 108),
+                square: true, light: false, glass: false,
+            },
+            "dock" => Self {
+                bg: c(17, 18, 25), line: c(40, 42, 56), hover: c(29, 31, 42), active: c(37, 40, 54),
+                accent: c(124, 134, 255), text: c(240, 241, 246), dim: c(138, 142, 160),
+                square: false, light: false, glass: false,
+            },
+            "tiling" => Self {
+                bg: c(16, 17, 20), line: c(38, 40, 46), hover: c(27, 29, 34), active: c(35, 37, 43),
+                accent: c(245, 182, 82), text: c(224, 226, 231), dim: c(120, 125, 138),
+                square: false, light: false, glass: false,
+            },
+            "road" => Self {
+                bg: c(247, 245, 240), line: c(226, 220, 207), hover: c(238, 233, 222), active: c(232, 225, 210),
+                accent: c(176, 134, 52), text: c(28, 26, 22), dim: c(124, 117, 104),
+                square: false, light: true, glass: false,
+            },
+            "ruby" => Self {
+                bg: c(26, 7, 13), line: c(72, 22, 36), hover: c(46, 13, 24), active: c(60, 17, 31),
+                accent: c(232, 52, 84), text: c(252, 238, 241), dim: c(178, 126, 139),
+                square: false, light: false, glass: false,
+            },
+            "win98" => Self {
+                bg: c(192, 192, 192), line: c(128, 128, 128), hover: c(212, 208, 200), active: c(160, 160, 160),
+                accent: c(0, 0, 128), text: c(0, 0, 0), dim: c(64, 64, 64),
+                square: true, light: true, glass: false,
+            },
+            "win7" => Self {
+                bg: c(31, 58, 96), line: c(72, 108, 154), hover: c(58, 92, 138), active: c(74, 112, 160),
+                accent: c(120, 190, 255), text: c(255, 255, 255), dim: c(176, 198, 226),
+                square: false, light: false, glass: true,
+            },
+            "win11-light" => Self {
+                bg: c(243, 243, 243), line: c(229, 229, 229), hover: c(234, 234, 234), active: c(214, 214, 214),
+                accent: c(0, 103, 192), text: c(26, 26, 26), dim: c(97, 97, 97),
+                square: false, light: true, glass: false,
+            },
+            "win11-dark" => Self {
+                bg: c(32, 32, 32), line: c(59, 59, 59), hover: c(42, 42, 42), active: c(51, 51, 51),
+                accent: c(96, 205, 255), text: c(255, 255, 255), dim: c(157, 157, 157),
+                square: false, light: false, glass: false,
+            },
+            "oxid" | "macos" => {
+                if mac_light {
+                    Self {
+                        bg: c(236, 238, 242), line: c(204, 206, 212), hover: c(224, 226, 231), active: c(212, 215, 221),
+                        accent: c(0, 122, 255), text: c(28, 28, 30), dim: c(98, 100, 108),
+                        square: false, light: true, glass: true,
+                    }
+                } else {
+                    Self {
+                        bg: c(30, 30, 32), line: c(62, 62, 66), hover: c(50, 50, 54), active: c(64, 64, 68),
+                        accent: c(10, 132, 255), text: c(242, 242, 247), dim: c(152, 152, 158),
+                        square: false, light: false, glass: true,
+                    }
+                }
+            }
+            _ => Self {
+                bg: c(22, 22, 24), line: c(46, 46, 50), hover: c(36, 36, 40), active: c(44, 44, 49),
+                accent: c(10, 132, 255), text: c(245, 245, 247), dim: c(142, 142, 147),
+                square: false, light: false, glass: false,
+            },
+        };
+
+        // Apply custom %ProgramData%\WinRust\colors.txt overrides if present
+        let colors_txt = read("colors.txt");
+        for part in colors_txt.split(|ch| ch == '\n' || ch == ';') {
+            if let Some((k, v)) = part.split_once('=') {
+                let hex = v.trim().trim_start_matches('#');
+                if hex.len() == 6 {
+                    if let std::result::Result::Ok(rgb) = u32::from_str_radix(hex, 16) {
+                        let col = argb(255, ((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "bg" => t.bg = col,
+                            "line" => t.line = col,
+                            "hover" => t.hover = col,
+                            "active" => t.active = col,
+                            "accent" => t.accent = col,
+                            "text" => t.text = col,
+                            "dim" => t.dim = col,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        t
+    }
+
+    pub fn on_accent(&self) -> u32 {
+        let r = ((self.accent >> 16) & 0xFF) as f32;
+        let g = ((self.accent >> 8) & 0xFF) as f32;
+        let b = (self.accent & 0xFF) as f32;
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if lum > 165.0 { argb(255, 16, 16, 18) } else { argb(255, 255, 255, 255) }
+    }
+}
+
 pub struct UiState {
     pub width: i32,
     pub height: i32,
@@ -98,6 +236,7 @@ pub struct UiState {
     pub phys_height: i32,
     pub dpi_scale: f32,
     pub pane_mode: bool,
+    pub winrust_theme: WinRustTheme,
     pub active_tab: AppTab,
     pub hover_id: Option<ControlId>,
     pub focus: FocusField,
@@ -126,6 +265,7 @@ impl UiState {
             phys_height: if pane_mode { 640 } else { 700 },
             dpi_scale: 1.0,
             pane_mode,
+            winrust_theme: WinRustTheme::load(),
             active_tab: AppTab::Messages,
             hover_id: None,
             focus: FocusField::None,
@@ -616,18 +756,29 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
             let hits = ui.layout_hits(phone);
 
             if ui.pane_mode {
-                // === WINRUST START MENU SIDE PANE (Frosted Glass Aesthetic) ===
-                draw_sidebar_bg(g, w, h);
-                stroke_round_rect(g, argb(90, 255, 255, 255), 1.0, 0.5, 0.5, w - 1.0, h - 1.0, 14.0);
+                // === WINRUST START MENU SIDE PANE (Follows live WinRust theme!) ===
+                let th = ui.winrust_theme;
+                let r_outer = if th.square { 0.5 } else { 14.0 };
+                let r_card = if th.square { 0.5 } else { 10.0 };
+                let r_btn = if th.square { 0.5 } else { 9.0 };
+                let on_acc = th.on_accent();
+                let status_ok = if th.light { argb(255, 22, 148, 62) } else { green };
+
+                fill_rect(g, th.bg, 0.0, 0.0, w, h);
+                if th.glass {
+                    let sheen = if th.light { argb(30, 255, 255, 255) } else { argb(18, 255, 255, 255) };
+                    fill_ellipse(g, sheen, -30.0, -40.0, w + 60.0, 180.0);
+                }
+                stroke_round_rect(g, th.line, 1.0, 0.5, 0.5, w - 1.0, h - 1.0, r_outer);
 
                 draw_phone_mini_icon(g, 16.0, 18.0);
-                draw_text(g, &phone.device_name, 14.5, true, white, 50.0, 18.0, w - 64.0, 22.0, false);
+                draw_text(g, &phone.device_name, 14.5, true, th.text, 50.0, 18.0, w - 64.0, 22.0, false);
                 let sub = if phone.battery_pct >= 0 {
                     format!("{}  •  {}%{}", phone.transport.label(), phone.battery_pct, if phone.charging { " ⚡" } else { "" })
                 } else {
                     phone.transport.label().to_string()
                 };
-                draw_text(g, &sub, 11.5, false, if phone.wifi_is_fresh() { green } else { muted }, 50.0, 39.0, w - 64.0, 18.0, false);
+                draw_text(g, &sub, 11.5, false, if phone.wifi_is_fresh() { status_ok } else { th.dim }, 50.0, 39.0, w - 64.0, 18.0, false);
 
                 // 2x2 Quick Tiles
                 for r in hits.iter() {
@@ -639,57 +790,61 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                         _ => continue,
                     };
                     let hov = ui.hover_id == Some(r.id);
-                    fill_round_rect(g, if active { accent } else if hov { tile_hov } else { tile_bg }, r.x, r.y, r.w, r.h, 10.0);
-                    draw_text(g, t1, 11.5, true, white, r.x + 10.0, r.y + 5.0, r.w - 16.0, 16.0, false);
-                    draw_text(g, t2, 10.5, false, if active { white } else { muted }, r.x + 10.0, r.y + 21.0, r.w - 16.0, 15.0, false);
+                    fill_round_rect(g, if active { th.accent } else if hov { th.active } else { th.hover }, r.x, r.y, r.w, r.h, r_card);
+                    stroke_round_rect(g, th.line, 0.8, r.x, r.y, r.w, r.h, r_card);
+                    draw_text(g, t1, 11.5, true, if active { on_acc } else { th.text }, r.x + 10.0, r.y + 5.0, r.w - 16.0, 16.0, false);
+                    draw_text(g, t2, 10.5, false, if active { on_acc } else { th.dim }, r.x + 10.0, r.y + 21.0, r.w - 16.0, 15.0, false);
                 }
 
                 // Recent Notifications / Messages feed
                 let mut y = 178.0;
-                draw_text(g, "Recent Activity", 11.5, true, muted, 16.0, y, w - 32.0, 18.0, false);
+                draw_text(g, "Recent Activity", 11.5, true, th.dim, 16.0, y, w - 32.0, 18.0, false);
                 y += 22.0;
                 if phone.notifications.is_empty() && phone.messages.is_empty() {
-                    fill_round_rect(g, argb(110, 30, 32, 36), 14.0, y, w - 28.0, 56.0, 10.0);
-                    draw_text(g, "No recent notifications or texts", 12.0, false, muted, 24.0, y, w - 48.0, 56.0, true);
+                    fill_round_rect(g, th.hover, 14.0, y, w - 28.0, 56.0, r_card);
+                    draw_text(g, "No recent notifications or texts", 12.0, false, th.dim, 24.0, y, w - 48.0, 56.0, true);
                 } else {
                     for n in phone.notifications.iter().take(4) {
                         if y + 54.0 > h - 116.0 { break; }
-                        fill_round_rect(g, argb(135, 32, 34, 38), 14.0, y, w - 28.0, 50.0, 10.0);
+                        fill_round_rect(g, th.hover, 14.0, y, w - 28.0, 50.0, r_card);
                         draw_app_badge(g, 22.0, y + 11.0, 26.0, &n.app);
-                        draw_text(g, &n.title, 12.0, true, white, 56.0, y + 7.0, w - 122.0, 17.0, false);
-                        draw_text_right(g, &n.time_str, 10.0, false, dim, w - 66.0, y + 7.0, 44.0, 16.0);
-                        draw_text(g, &n.body, 11.0, false, muted, 56.0, y + 25.0, w - 80.0, 17.0, false);
+                        draw_text(g, &n.title, 12.0, true, th.text, 56.0, y + 7.0, w - 122.0, 17.0, false);
+                        draw_text_right(g, &n.time_str, 10.0, false, th.dim, w - 66.0, y + 7.0, 44.0, 16.0);
+                        draw_text(g, &n.body, 11.0, false, th.dim, 56.0, y + 25.0, w - 80.0, 17.0, false);
                         y += 56.0;
                     }
                     for (addr, sender, body, tstr) in phone.sms_threads().into_iter().take(3) {
                         if y + 54.0 > h - 116.0 { break; }
-                        fill_round_rect(g, argb(135, 32, 34, 38), 14.0, y, w - 28.0, 50.0, 10.0);
+                        fill_round_rect(g, th.hover, 14.0, y, w - 28.0, 50.0, r_card);
                         let disp = if sender == addr { format_phone(&addr) } else { sender };
                         draw_avatar(g, 35.0, y + 25.0, 13.0, &disp);
-                        draw_text(g, &disp, 12.0, true, white, 56.0, y + 7.0, w - 122.0, 17.0, false);
-                        draw_text_right(g, &tstr, 10.0, false, dim, w - 66.0, y + 7.0, 44.0, 16.0);
-                        draw_text(g, &body, 11.0, false, muted, 56.0, y + 25.0, w - 80.0, 17.0, false);
+                        draw_text(g, &disp, 12.0, true, th.text, 56.0, y + 7.0, w - 122.0, 17.0, false);
+                        draw_text_right(g, &tstr, 10.0, false, th.dim, w - 66.0, y + 7.0, 44.0, 16.0);
+                        draw_text(g, &body, 11.0, false, th.dim, 56.0, y + 25.0, w - 80.0, 17.0, false);
                         y += 56.0;
                     }
                 }
 
                 // Mini Now Playing bar
                 let my = h - 108.0;
-                fill_round_rect(g, argb(150, 52, 58, 56), 14.0, my, w - 28.0, 52.0, 12.0);
+                fill_round_rect(g, th.hover, 14.0, my, w - 28.0, 52.0, r_card);
+                stroke_round_rect(g, th.line, 0.8, 14.0, my, w - 28.0, 52.0, r_card);
                 let mt = if phone.media.title.is_empty() { "No Media Playing" } else { &phone.media.title };
-                draw_text(g, mt, 11.5, true, white, 24.0, my + 5.0, w - 48.0, 17.0, true);
+                draw_text(g, mt, 11.5, true, th.text, 24.0, my + 5.0, w - 48.0, 17.0, true);
                 for (id, lbl) in [(ControlId::MediaPrev, "⏮"), (ControlId::MediaPlayPause, if phone.media.playing { "⏸" } else { "▶" }), (ControlId::MediaNext, "⏭")] {
                     if let Some(r) = hits.iter().find(|h| h.id == id) {
-                        if ui.hover_id == Some(id) { fill_round_rect(g, tile_hov, r.x, r.y, r.w, r.h, 6.0); }
-                        draw_text(g, lbl, 13.0, true, white, r.x, r.y, r.w, r.h, true);
+                        if ui.hover_id == Some(id) { fill_round_rect(g, th.active, r.x, r.y, r.w, r.h, 6.0); }
+                        draw_text(g, lbl, 13.0, true, th.text, r.x, r.y, r.w, r.h, true);
                     }
                 }
 
                 // Bottom Open App + Refresh
-                for (id, lbl, bg) in [(ControlId::OpenFullApp, "Open PhoneLink", accent), (ControlId::Refresh, "↻", tile_bg)] {
+                for (id, lbl, is_acc) in [(ControlId::OpenFullApp, "Open PhoneLink", true), (ControlId::Refresh, "↻", false)] {
                     if let Some(r) = hits.iter().find(|h| h.id == id) {
-                        fill_round_rect(g, if ui.hover_id == Some(id) { tile_hov } else { bg }, r.x, r.y, r.w, r.h, 9.0);
-                        draw_text(g, lbl, 12.5, true, white, r.x, r.y, r.w, r.h, true);
+                        let bg_col = if is_acc { th.accent } else if ui.hover_id == Some(id) { th.active } else { th.hover };
+                        let fg_col = if is_acc { on_acc } else { th.text };
+                        fill_round_rect(g, bg_col, r.x, r.y, r.w, r.h, r_btn);
+                        draw_text(g, lbl, 12.5, true, fg_col, r.x, r.y, r.w, r.h, true);
                     }
                 }
             } else {

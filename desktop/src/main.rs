@@ -203,6 +203,14 @@ impl App {
                 if x + pane_w > screen_w - gap { x = (src_rc.left - pane_w - gap).max(gap); }
                 let changed = src_rc.left != self.last_start_rect.left || src_rc.top != self.last_start_rect.top || src_rc.right != self.last_start_rect.right || src_rc.bottom != self.last_start_rect.bottom;
                 if !self.pane_visible || changed {
+                    let latest_theme = WinRustTheme::load();
+                    if latest_theme != self.ui.winrust_theme {
+                        self.ui.winrust_theme = latest_theme;
+                        let dark: i32 = if latest_theme.light { 0 } else { 1 };
+                        let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const i32 as *const _, size_of::<i32>() as u32);
+                        let corner: u32 = if latest_theme.square { DWMWCP_DONOTROUND as u32 } else { DWMWCP_ROUND as u32 };
+                        let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &corner as *const u32 as *const _, size_of::<u32>() as u32);
+                    }
                     self.last_start_rect = src_rc;
                     SetWindowPos(self.hwnd, HWND_TOPMOST, x, src_rc.top, pane_w, pane_h, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                     if !self.pane_visible {
@@ -410,7 +418,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_TIMER => {
-            if wparam == TIMER_POLL { app.trigger_poll(); }
+            if wparam == TIMER_POLL {
+                if app.ui.pane_mode {
+                    let latest = WinRustTheme::load();
+                    if latest != app.ui.winrust_theme {
+                        app.ui.winrust_theme = latest;
+                        app.invalidate();
+                    }
+                }
+                app.trigger_poll();
+            }
             else if wparam == TIMER_SNAP && app.ui.pane_mode { app.snap_to_winrust_start(); }
             0
         }
