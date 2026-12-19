@@ -41,11 +41,13 @@ Measured side-by-side on Windows 11 with both apps actively connected and syncin
 | `CrossDeviceService` | `174.1 MB` | `60.9 MB` |
 | `CrossDeviceResume` | `40.0 MB` | `30.7 MB` |
 | **Windows Phone Link Total** | **`559.6 MB`** | **`346.7 MB`** |
-| **PhoneLink Rust (`phonelink-rust.exe`)** | **`25.6 MB`** | **`5.4 MB`** |
+| `phonelink-rust.exe` (Desktop App) | `20.0 MB` | `4.0 MB` |
+| `phonelink-rust.exe --winrust-pane` (Start Menu Side Pane) | `19.0 MB` | `5.1 MB` |
+| **PhoneLink Rust Total (Both Running)** | **`39.0 MB`** | **`9.1 MB`** |
 
-- **~22× less Working Set RAM** (`25.6 MB` vs `559.6 MB`)
-- **~64× less Private RAM** (`5.4 MB` vs `346.7 MB`)
-- **Single ~530 KB native Windows executable** — no WebView2, no Electron, no XAML/WinUI bloat, crisp Per-Monitor HiDPI V2 rendering.
+- **~14× less Working Set RAM combined** (`39.0 MB` vs `559.6 MB`) — or **~28× less** for the desktop app alone (`20.0 MB`)
+- **~38× less Private RAM combined** (`9.1 MB` vs `346.7 MB`) — or **~86× less** for the desktop app alone (`4.0 MB`)
+- **Single `788 KB` native Windows executable** (with 3-column UI, Camera Link, and AES-256-GCM encryption) — no WebView2, no Electron, no XAML/WinUI bloat, crisp Per-Monitor HiDPI V2 rendering.
 
 ---
 
