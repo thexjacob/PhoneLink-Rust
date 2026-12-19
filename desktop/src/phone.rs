@@ -1,0 +1,545 @@
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const KDE_PORT: u16 = 1716;
+pub const WIFI_BEACON_PORT: u16 = 41716;
+pub const WIFI_SYNC_PORT: u16 = 41717;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transport {
+    None,
+    WifiApp,
+    Adb,
+    KdeConnect,
+}
+
+impl Transport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Transport::None => "Not Connected",
+            Transport::WifiApp => "Wi-Fi Linked",
+            Transport::Adb => "ADB Connected",
+            Transport::KdeConnect => "KDE Connect",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NotificationItem {
+    pub key: String,
+    pub app: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct MessageItem {
+    pub address: String,
+    pub sender: String,
+    pub body: String,
+    pub is_me: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallItem {
+    pub number: String,
+    pub name: String,
+    pub call_type: String,
+    pub duration_s: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PhotoItem {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct KdeDevice {
+    pub id: String,
+    pub name: String,
+    pub ip: String,
+    pub last_seen: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingFile {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct PhoneState {
+    pub transport: Transport,
+    pub device_name: String,
+    pub device_serial: String,
+    pub wifi_ip: String,
+    pub wifi_last_seen: Option<Instant>,
+    pub battery_pct: i32,
+    pub charging: bool,
+    pub notifications: Vec<NotificationItem>,
+    pub messages: Vec<MessageItem>,
+    pub calls: Vec<CallItem>,
+    pub photos: Vec<PhotoItem>,
+    pub kde_devices: Vec<KdeDevice>,
+    pub adb_available: bool,
+    pub status_line: String,
+    pub pending_cmds: VecDeque<String>,
+    pub pending_file: Option<PendingFile>,
+    pub is_server_owner: bool,
+}
+
+impl PhoneState {
+    pub fn new() -> Self {
+        Self {
+            transport: Transport::None,
+            device_name: "No Phone Linked".to_string(),
+            device_serial: String::new(),
+            wifi_ip: String::new(),
+            wifi_last_seen: None,
+            battery_pct: -1,
+            charging: false,
+            notifications: Vec::new(),
+            messages: Vec::new(),
+            calls: Vec::new(),
+            photos: scan_cached_photos(),
+            kde_devices: Vec::new(),
+            adb_available: find_adb().is_some(),
+            status_line: "Waiting for PhoneLink Companion (Wi-Fi) or ADB...".to_string(),
+            pending_cmds: VecDeque::new(),
+            pending_file: None,
+            is_server_owner: false,
+        }
+    }
+
+    pub fn wifi_is_fresh(&self) -> bool {
+        self.wifi_last_seen
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
+    }
+
+    pub fn sms_threads(&self) -> Vec<(String, String, String)> {
+        let mut out: Vec<(String, String, String)> = Vec::new();
+        for m in &self.messages {
+            let norm = norm_addr(&m.address);
+            if !out.iter().any(|(a, _, _)| norm_addr(a) == norm) {
+                out.push((m.address.clone(), m.sender.clone(), m.body.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn conversation_for(&self, address: &str) -> Vec<&MessageItem> {
+        let norm = norm_addr(address);
+        let mut msgs: Vec<&MessageItem> = self
+            .messages
+            .iter()
+            .filter(|m| norm_addr(&m.address) == norm)
+            .collect();
+        msgs.reverse();
+        msgs
+    }
+
+    fn serialize_snapshot(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        out.push_str(&format!("name={}\n", self.device_name));
+        out.push_str(&format!("ip={}\n", self.wifi_ip));
+        out.push_str(&format!("battery={}\n", self.battery_pct));
+        out.push_str(&format!("charging={}\n", if self.charging { 1 } else { 0 }));
+        out.push_str(&format!("fresh={}\n", if self.wifi_is_fresh() { 1 } else { 0 }));
+        for n in &self.notifications {
+            out.push_str(&format!("notif={}\t{}\t{}\t{}\n", n.key, n.app, n.title, n.body));
+        }
+        for m in &self.messages {
+            out.push_str(&format!("sms={}\t{}\t{}\t{}\n", m.address, m.sender, if m.is_me { 1 } else { 0 }, m.body));
+        }
+        for c in &self.calls {
+            out.push_str(&format!("call={}\t{}\t{}\t{}\n", c.number, c.name, c.call_type, c.duration_s));
+        }
+        out
+    }
+}
+
+pub fn norm_addr(s: &str) -> String {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 10 {
+        digits[digits.len() - 10..].to_string()
+    } else if !digits.is_empty() {
+        digits
+    } else {
+        s.trim().to_lowercase()
+    }
+}
+
+pub fn photos_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
+    let dir = base.join(r"Programs\PhoneLink Rust\photos");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn scan_cached_photos() -> Vec<PhotoItem> {
+    let dir = photos_dir();
+    let mut items = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    items.push(PhotoItem { name: name.to_string(), path: p.to_string_lossy().into_owned() });
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| b.name.cmp(&a.name));
+    items.truncate(16);
+    items
+}
+
+pub fn find_adb() -> Option<PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local).join(r"Android\Sdk\platform-tools\adb.exe");
+        if p.is_file() { return Some(p); }
+    }
+    let fallback = PathBuf::from(r"C:\platform-tools\adb.exe");
+    if fallback.is_file() { return Some(fallback); }
+    Command::new("adb").arg("version").creation_flags(CREATE_NO_WINDOW).output().ok().filter(|o| o.status.success()).map(|_| PathBuf::from("adb"))
+}
+
+fn run_adb(adb: &PathBuf, args: &[&str]) -> Option<String> {
+    let out = Command::new(adb).args(args).creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    if out.status.success() { Some(String::from_utf8_lossy(&out.stdout).into_owned()) } else { None }
+}
+
+pub fn spawn_wifi_companion_server(state: Arc<Mutex<PhoneState>>, on_update: Box<dyn Fn() + Send + Sync>) {
+    let on_update = Arc::new(on_update);
+    std::thread::spawn(move || match TcpListener::bind(("0.0.0.0", WIFI_SYNC_PORT)) {
+        Ok(listener) => {
+            if let Ok(mut s) = state.lock() { s.is_server_owner = true; }
+            std::thread::spawn(|| {
+                let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return };
+                let _ = sock.set_broadcast(true);
+                let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WinRust-PC".to_string());
+                let beacon = format!("{{\"phonelink\":\"pc\",\"host\":\"{}\",\"port\":{}}}", host, WIFI_SYNC_PORT);
+                let target = SocketAddr::from(([255, 255, 255, 255], WIFI_BEACON_PORT));
+                loop {
+                    let _ = sock.send_to(beacon.as_bytes(), target);
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            });
+            for stream in listener.incoming().flatten() {
+                let st = Arc::clone(&state);
+                let cb = Arc::clone(&on_update);
+                std::thread::spawn(move || handle_wifi_client(stream, &st, &*cb));
+            }
+        }
+        Err(_) => loop {
+            if pull_local_daemon_state(&state) { on_update(); }
+            std::thread::sleep(Duration::from_secs(2));
+        },
+    });
+}
+
+fn pull_local_daemon_state(state: &Arc<Mutex<PhoneState>>) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], WIFI_SYNC_PORT)), Duration::from_millis(600)) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    if stream.write_all(b"GET /state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_err() { return false; }
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    let body = String::from_utf8_lossy(&buf[pos + 4..]);
+    let (mut ip, mut fresh) = (String::new(), false);
+    for l in body.lines() {
+        if let Some(v) = l.strip_prefix("ip=") { ip = v.trim().to_string(); }
+        else if let Some(v) = l.strip_prefix("fresh=") { fresh = v.trim() == "1"; }
+    }
+    if fresh {
+        parse_sync_payload(&body, &ip, state);
+        if let Ok(mut s) = state.lock() { s.photos = scan_cached_photos(); }
+        return true;
+    }
+    false
+}
+
+fn forward_cmd_to_local_daemon(cmd: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], WIFI_SYNC_PORT)), Duration::from_millis(800)) else { return false };
+    let req = format!("POST /cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", cmd.len(), cmd);
+    stream.write_all(req.as_bytes()).is_ok()
+}
+
+fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_update: &dyn Fn()) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let peer_ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    while raw.len() < 65536 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") { header_end = Some(pos + 4); break; }
+            }
+            Err(_) => break,
+        }
+    }
+    let Some(h_end) = header_end else { return };
+    let header_str = String::from_utf8_lossy(&raw[..h_end]).into_owned();
+    let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+    let content_len: usize = header_str.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0).min(8 * 1024 * 1024);
+    let mut body = raw[h_end..].to_vec();
+    while body.len() < content_len {
+        match stream.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => body.extend_from_slice(&chunk[..n]) }
+    }
+
+    if method == "POST" && path == "/sync" {
+        parse_sync_payload(&String::from_utf8_lossy(&body), &peer_ip, state);
+        on_update();
+        let next_cmd = state.lock().ok().and_then(|mut s| s.pending_cmds.pop_front()).unwrap_or_default();
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", next_cmd.len(), next_cmd);
+        let _ = stream.write_all(resp.as_bytes());
+    } else if method == "POST" && path.starts_with("/photo") {
+        let raw_name = path.split_once("name=").map(|(_, v)| v).unwrap_or("photo.jpg");
+        let safe_name: String = raw_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' }).collect();
+        if !body.is_empty() && !safe_name.is_empty() && std::fs::write(photos_dir().join(&safe_name), &body).is_ok() {
+            if let Ok(mut s) = state.lock() { s.photos = scan_cached_photos(); }
+            on_update();
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    } else if method == "GET" && path == "/state" {
+        let snap = state.lock().ok().map(|s| s.serialize_snapshot()).unwrap_or_default();
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", snap.len(), snap);
+        let _ = stream.write_all(resp.as_bytes());
+    } else if method == "POST" && path == "/cmd" && peer_ip == "127.0.0.1" {
+        let cmd = String::from_utf8_lossy(&body).trim().to_string();
+        if !cmd.is_empty() {
+            if let Ok(mut s) = state.lock() {
+                if let Some(fpath) = cmd.strip_prefix("localfile:") {
+                    let p = PathBuf::from(fpath);
+                    let fname = p.file_name().and_then(|x| x.to_str()).unwrap_or("file").to_string();
+                    s.pending_file = Some(PendingFile { name: fname.clone(), path: p });
+                    s.pending_cmds.push_back(format!("file:{fname}"));
+                } else {
+                    s.pending_cmds.push_back(cmd);
+                }
+            }
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    } else if method == "GET" && path == "/file" {
+        if let Some(pf) = state.lock().ok().and_then(|s| s.pending_file.clone()) {
+            if let Ok(bytes) = std::fs::read(&pf.path) {
+                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-File-Name: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", pf.name, bytes.len());
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&bytes);
+                return;
+            }
+        }
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    } else {
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    }
+}
+
+fn parse_sync_payload(text: &str, peer_ip: &str, state: &Arc<Mutex<PhoneState>>) {
+    let (mut name, mut battery, mut charging) = (String::new(), -1, false);
+    let (mut notifs, mut messages, mut calls) = (Vec::new(), Vec::new(), Vec::new());
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("name=") { name = v.trim().to_string(); }
+        else if let Some(v) = line.strip_prefix("battery=") { if let Ok(n) = v.trim().parse::<i32>() { battery = n.clamp(0, 100); } }
+        else if let Some(v) = line.strip_prefix("charging=") { charging = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"); }
+        else if let Some(v) = line.strip_prefix("notif=") {
+            let p: Vec<&str> = v.splitn(4, '\t').collect();
+            if p.len() == 4 { notifs.push(NotificationItem { key: p[0].trim().into(), app: p[1].trim().into(), title: p[2].trim().into(), body: p[3].trim().into() }); }
+            else if p.len() == 3 { notifs.push(NotificationItem { key: String::new(), app: p[0].trim().into(), title: p[1].trim().into(), body: p[2].trim().into() }); }
+        } else if let Some(v) = line.strip_prefix("sms=") {
+            let p: Vec<&str> = v.splitn(4, '\t').collect();
+            if p.len() == 4 {
+                let address = p[0].trim().to_string();
+                let sender = if p[1].trim().is_empty() { address.clone() } else { p[1].trim().to_string() };
+                let is_me = p[2].trim() == "1";
+                let body = p[3].trim().to_string();
+                if !address.is_empty() && !body.is_empty() { messages.push(MessageItem { address, sender, body, is_me }); }
+            }
+        } else if let Some(v) = line.strip_prefix("call=") {
+            let p: Vec<&str> = v.splitn(4, '\t').collect();
+            if p.len() == 4 {
+                let number = p[0].trim().to_string();
+                let cname = if p[1].trim().is_empty() { number.clone() } else { p[1].trim().to_string() };
+                if !number.is_empty() { calls.push(CallItem { number, name: cname, call_type: p[2].trim().into(), duration_s: p[3].trim().parse().unwrap_or(0) }); }
+            }
+        }
+    }
+    if let Ok(mut s) = state.lock() {
+        s.transport = Transport::WifiApp;
+        if !name.is_empty() { s.device_name = name; }
+        s.wifi_ip = peer_ip.to_string();
+        s.wifi_last_seen = Some(Instant::now());
+        if battery >= 0 { s.battery_pct = battery; }
+        s.charging = charging;
+        s.notifications = notifs;
+        s.messages = messages;
+        s.calls = calls;
+        s.status_line = format!("Connected over Wi-Fi ({peer_ip})");
+    }
+}
+
+pub fn poll_adb_once(state: &Arc<Mutex<PhoneState>>) {
+    if state.lock().ok().is_some_and(|s| s.wifi_is_fresh()) { return; }
+    let Some(adb) = find_adb() else { return };
+    let Some(devs_out) = run_adb(&adb, &["devices", "-l"]) else { return };
+    let (mut serial, mut model) = (String::new(), String::new());
+    for line in devs_out.lines().skip(1) {
+        let line = line.trim();
+        if line.is_empty() || (!line.contains("\tdevice") && !line.contains(" device ")) { continue; }
+        let mut parts = line.split_whitespace();
+        if let Some(ser) = parts.next() { serial = ser.to_string(); }
+        for tok in parts { if let Some(m) = tok.strip_prefix("model:") { model = m.replace('_', " "); } }
+        if !serial.is_empty() { break; }
+    }
+    if serial.is_empty() { return; }
+    if model.is_empty() {
+        model = run_adb(&adb, &["-s", &serial, "shell", "getprop", "ro.product.model"]).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| serial.clone());
+    }
+    let (mut battery_pct, mut charging) = (-1, false);
+    if let Some(bat) = run_adb(&adb, &["-s", &serial, "shell", "dumpsys", "battery"]) {
+        for line in bat.lines() {
+            let l = line.trim();
+            if let Some(v) = l.strip_prefix("level:") { if let Ok(n) = v.trim().parse::<i32>() { battery_pct = n.clamp(0, 100); } }
+            else if l.starts_with("AC powered: true") || l.starts_with("USB powered: true") || l.starts_with("Wireless powered: true") { charging = true; }
+        }
+    }
+    if let Ok(mut s) = state.lock() {
+        if s.wifi_is_fresh() { return; }
+        s.adb_available = true;
+        s.transport = Transport::Adb;
+        s.device_name = model;
+        s.device_serial = serial.clone();
+        s.battery_pct = battery_pct;
+        s.charging = charging;
+        s.status_line = format!("Connected via ADB ({serial})");
+    }
+}
+
+pub fn spawn_kde_connect_discovery(state: Arc<Mutex<PhoneState>>) {
+    std::thread::spawn(move || {
+        let Ok(sock) = UdpSocket::bind(("0.0.0.0", KDE_PORT)).or_else(|_| UdpSocket::bind(("0.0.0.0", 0))) else { return };
+        let _ = sock.set_broadcast(true);
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(600)));
+        let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WinRust-PC".to_string());
+        let identity = format!("{{\"id\":1,\"type\":\"kdeconnect.identity\",\"body\":{{\"deviceId\":\"winrust_phonelink_{}\",\"deviceName\":\"{} (PhoneLink Rust)\",\"deviceType\":\"desktop\",\"protocolVersion\":7,\"tcpPort\":{}}}}}\n", host.to_lowercase(), host, KDE_PORT);
+        let mut last_bcast = Instant::now() - Duration::from_secs(60);
+        let mut buf = [0u8; 4096];
+        loop {
+            if last_bcast.elapsed() >= Duration::from_secs(8) {
+                let _ = sock.send_to(identity.as_bytes(), SocketAddr::from(([255, 255, 255, 255], KDE_PORT)));
+                last_bcast = Instant::now();
+            }
+            if let Ok((n, src)) = sock.recv_from(&mut buf) {
+                if let Ok(txt) = std::str::from_utf8(&buf[..n]) {
+                    if txt.contains("kdeconnect.identity") && !txt.contains("winrust_phonelink_") {
+                        let ip = src.ip().to_string();
+                        if let Ok(mut s) = state.lock() {
+                            if !s.kde_devices.iter().any(|d| d.ip == ip) {
+                                s.kde_devices.push(KdeDevice { id: ip.clone(), name: "KDE Connect Device".into(), ip: ip.clone(), last_seen: Instant::now() });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut s) = state.lock() { s.kde_devices.retain(|d| d.last_seen.elapsed() < Duration::from_secs(60)); }
+        }
+    });
+}
+
+fn queue_wifi_cmd(state: &Arc<Mutex<PhoneState>>, cmd: String) -> bool {
+    let (fresh, is_owner) = state.lock().ok().map(|s| (s.wifi_is_fresh(), s.is_server_owner)).unwrap_or((false, false));
+    if !fresh { return false; }
+    if is_owner { state.lock().ok().map(|mut s| s.pending_cmds.push_back(cmd)).is_some() } else { forward_cmd_to_local_daemon(&cmd) }
+}
+
+pub fn action_send_sms(state: &Arc<Mutex<PhoneState>>, number: &str, body: &str) -> String {
+    let (num, msg) = (number.trim(), body.trim().replace(['\t', '\r', '\n'], " "));
+    if num.is_empty() || msg.is_empty() { return "Enter a phone number and message".into(); }
+    if queue_wifi_cmd(state, format!("sms:{num}\t{msg}")) {
+        if let Ok(mut s) = state.lock() {
+            let sender = s.messages.iter().find(|m| norm_addr(&m.address) == norm_addr(num)).map(|m| m.sender.clone()).unwrap_or_else(|| num.into());
+            s.messages.insert(0, MessageItem { address: num.into(), sender, body: msg, is_me: true });
+        }
+        return format!("Sent SMS to {num}!");
+    }
+    "Connect PhoneLink Companion over Wi-Fi to send SMS".into()
+}
+
+pub fn action_place_call(state: &Arc<Mutex<PhoneState>>, number: &str) -> String {
+    let num = number.trim();
+    if num.is_empty() { return "Enter a phone number to call".into(); }
+    if queue_wifi_cmd(state, format!("call:{num}")) { return format!("Calling {num} on your phone..."); }
+    "Connect phone via Wi-Fi to place calls".into()
+}
+
+pub fn action_dismiss_notif(state: &Arc<Mutex<PhoneState>>, key: &str) -> String {
+    if !key.is_empty() && queue_wifi_cmd(state, format!("dismiss:{key}")) {
+        if let Ok(mut s) = state.lock() { s.notifications.retain(|n| n.key != key); }
+        return "Dismissed notification".into();
+    }
+    "Connect over Wi-Fi to dismiss notifications".into()
+}
+
+pub fn action_push_file(state: &Arc<Mutex<PhoneState>>, path: &str) -> String {
+    let (fresh, is_owner) = state.lock().ok().map(|s| (s.wifi_is_fresh(), s.is_server_owner)).unwrap_or((false, false));
+    if fresh {
+        let fname = std::path::Path::new(path).file_name().and_then(|x| x.to_str()).unwrap_or("file").to_string();
+        if is_owner {
+            if let Ok(mut s) = state.lock() {
+                s.pending_file = Some(PendingFile { name: fname.clone(), path: PathBuf::from(path) });
+                s.pending_cmds.push_back(format!("file:{fname}"));
+            }
+            return format!("Sending {fname} over Wi-Fi...");
+        } else if forward_cmd_to_local_daemon(&format!("localfile:{path}")) {
+            return format!("Sending {fname} over Wi-Fi...");
+        }
+    }
+    if let Some(adb) = find_adb() {
+        let serial = state.lock().ok().map(|s| s.device_serial.clone()).unwrap_or_default();
+        if !serial.is_empty() && run_adb(&adb, &["-s", &serial, "push", path, "/sdcard/Download/"]).is_some() {
+            return "Sent file via ADB → /sdcard/Download/".into();
+        }
+    }
+    "Connect phone via Wi-Fi or ADB to send files".into()
+}
+
+pub fn action_screenshot(state: &Arc<Mutex<PhoneState>>) -> String {
+    let Some(adb) = find_adb() else { return "ADB not found".into() };
+    let serial = state.lock().ok().map(|s| s.device_serial.clone()).unwrap_or_default();
+    if serial.is_empty() { return "Plug in via USB/Wireless ADB for screenshot".into(); }
+    let Ok(out) = Command::new(&adb).args(["-s", &serial, "exec-out", "screencap", "-p"]).creation_flags(CREATE_NO_WINDOW).output() else { return "Screenshot failed".into() };
+    if !out.status.success() || out.stdout.len() < 100 { return "Screenshot failed".into(); }
+    let pics = std::env::var("USERPROFILE").map(|h| PathBuf::from(h).join("Pictures")).unwrap_or_else(|_| PathBuf::from("."));
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let dest = pics.join(format!("PhoneLink_{ts}.png"));
+    if std::fs::write(&dest, &out.stdout).is_ok() {
+        let _ = Command::new("cmd").args(["/C", "start", "", &dest.to_string_lossy()]).creation_flags(CREATE_NO_WINDOW).spawn();
+        return format!("Saved {}", dest.file_name().unwrap_or_default().to_string_lossy());
+    }
+    "Could not write screenshot".into()
+}
+
+pub fn action_ring_phone(state: &Arc<Mutex<PhoneState>>) -> String {
+    if queue_wifi_cmd(state, "ring".into()) { return "Ringing phone over Wi-Fi!".into(); }
+    "Connect phone via Wi-Fi to ring".into()
+}
+
+pub fn action_send_clipboard(state: &Arc<Mutex<PhoneState>>, text: &str) -> String {
+    if text.trim().is_empty() { return "PC clipboard is empty".into(); }
+    let one_line = text.replace(['\r', '\n'], " ");
+    if queue_wifi_cmd(state, format!("clipboard:{one_line}")) { return "Sent clipboard over Wi-Fi!".into(); }
+    "Connect phone via Wi-Fi to sync clipboard".into()
+}
