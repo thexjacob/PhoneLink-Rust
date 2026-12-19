@@ -12,12 +12,16 @@ const KDE_PORT: u16 = 1716;
 pub const WIFI_BEACON_PORT: u16 = 41716;
 pub const WIFI_SYNC_PORT: u16 = 41717;
 
+/// Active phone transport. `LinkToWindows` is reserved for future integration
+/// with Microsoft's Link to Windows protocol (e.g., porting nnnlog/phone-link's engine).
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Transport {
     None,
     WifiApp,
     Adb,
     KdeConnect,
+    LinkToWindows,
 }
 
 impl Transport {
@@ -27,6 +31,7 @@ impl Transport {
             Transport::WifiApp => "Wi-Fi Linked",
             Transport::Adb => "ADB Connected",
             Transport::KdeConnect => "KDE Connect",
+            Transport::LinkToWindows => "Link to Windows",
         }
     }
 }
@@ -37,6 +42,8 @@ pub struct NotificationItem {
     pub app: String,
     pub title: String,
     pub body: String,
+    pub can_reply: bool,
+    pub time_str: String,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +52,7 @@ pub struct MessageItem {
     pub sender: String,
     pub body: String,
     pub is_me: bool,
+    pub time_str: String,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +61,21 @@ pub struct CallItem {
     pub name: String,
     pub call_type: String,
     pub duration_s: u64,
+    pub time_str: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContactItem {
+    pub name: String,
+    pub number: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MediaState {
+    pub playing: bool,
+    pub app: String,
+    pub title: String,
+    pub artist: String,
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +84,7 @@ pub struct PhotoItem {
     pub path: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct KdeDevice {
     pub id: String,
@@ -84,9 +108,14 @@ pub struct PhoneState {
     pub wifi_last_seen: Option<Instant>,
     pub battery_pct: i32,
     pub charging: bool,
+    pub dnd_enabled: bool,
+    pub ringer_mode: String,
+    pub media: MediaState,
     pub notifications: Vec<NotificationItem>,
+    pub pinned_notifs: Vec<String>,
     pub messages: Vec<MessageItem>,
     pub calls: Vec<CallItem>,
+    pub contacts: Vec<ContactItem>,
     pub photos: Vec<PhotoItem>,
     pub kde_devices: Vec<KdeDevice>,
     pub adb_available: bool,
@@ -106,9 +135,14 @@ impl PhoneState {
             wifi_last_seen: None,
             battery_pct: -1,
             charging: false,
+            dnd_enabled: false,
+            ringer_mode: "Sound".to_string(),
+            media: MediaState::default(),
             notifications: Vec::new(),
+            pinned_notifs: Vec::new(),
             messages: Vec::new(),
             calls: Vec::new(),
+            contacts: Vec::new(),
             photos: scan_cached_photos(),
             kde_devices: Vec::new(),
             adb_available: find_adb().is_some(),
@@ -124,12 +158,12 @@ impl PhoneState {
             .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
     }
 
-    pub fn sms_threads(&self) -> Vec<(String, String, String)> {
-        let mut out: Vec<(String, String, String)> = Vec::new();
+    pub fn sms_threads(&self) -> Vec<(String, String, String, String)> {
+        let mut out: Vec<(String, String, String, String)> = Vec::new();
         for m in &self.messages {
             let norm = norm_addr(&m.address);
-            if !out.iter().any(|(a, _, _)| norm_addr(a) == norm) {
-                out.push((m.address.clone(), m.sender.clone(), m.body.clone()));
+            if !out.iter().any(|(a, _, _, _)| norm_addr(a) == norm) {
+                out.push((m.address.clone(), m.sender.clone(), m.body.clone(), m.time_str.clone()));
             }
         }
         out
@@ -146,21 +180,65 @@ impl PhoneState {
         msgs
     }
 
+    pub fn calls_for(&self, number: &str) -> Vec<&CallItem> {
+        let norm = norm_addr(number);
+        self.calls
+            .iter()
+            .filter(|c| norm_addr(&c.number) == norm)
+            .collect()
+    }
+
+    pub fn is_pinned(&self, key: &str) -> bool {
+        !key.is_empty() && self.pinned_notifs.iter().any(|k| k == key)
+    }
+
+    pub fn toggle_pin(&mut self, key: &str) {
+        if key.is_empty() { return; }
+        if let Some(pos) = self.pinned_notifs.iter().position(|k| k == key) {
+            self.pinned_notifs.remove(pos);
+        } else {
+            self.pinned_notifs.push(key.to_string());
+        }
+    }
+
     fn serialize_snapshot(&self) -> String {
-        let mut out = String::with_capacity(2048);
+        let mut out = String::with_capacity(4096);
         out.push_str(&format!("name={}\n", self.device_name));
         out.push_str(&format!("ip={}\n", self.wifi_ip));
         out.push_str(&format!("battery={}\n", self.battery_pct));
         out.push_str(&format!("charging={}\n", if self.charging { 1 } else { 0 }));
+        out.push_str(&format!("dnd={}\n", if self.dnd_enabled { 1 } else { 0 }));
+        out.push_str(&format!("ringer={}\n", self.ringer_mode));
         out.push_str(&format!("fresh={}\n", if self.wifi_is_fresh() { 1 } else { 0 }));
+        if !self.media.title.is_empty() {
+            out.push_str(&format!(
+                "media={}\t{}\t{}\t{}\n",
+                if self.media.playing { 1 } else { 0 },
+                self.media.app,
+                self.media.title,
+                self.media.artist
+            ));
+        }
         for n in &self.notifications {
-            out.push_str(&format!("notif={}\t{}\t{}\t{}\n", n.key, n.app, n.title, n.body));
+            out.push_str(&format!(
+                "notif={}\t{}\t{}\t{}\t{}\t{}\n",
+                n.key, n.app, n.title, n.body, if n.can_reply { 1 } else { 0 }, n.time_str
+            ));
         }
         for m in &self.messages {
-            out.push_str(&format!("sms={}\t{}\t{}\t{}\n", m.address, m.sender, if m.is_me { 1 } else { 0 }, m.body));
+            out.push_str(&format!(
+                "sms={}\t{}\t{}\t{}\t{}\n",
+                m.address, m.sender, if m.is_me { 1 } else { 0 }, m.body, m.time_str
+            ));
         }
         for c in &self.calls {
-            out.push_str(&format!("call={}\t{}\t{}\t{}\n", c.number, c.name, c.call_type, c.duration_s));
+            out.push_str(&format!(
+                "call={}\t{}\t{}\t{}\t{}\n",
+                c.number, c.name, c.call_type, c.duration_s, c.time_str
+            ));
+        }
+        for ct in &self.contacts {
+            out.push_str(&format!("contact={}\t{}\n", ct.name, ct.number));
         }
         out
     }
@@ -198,7 +276,7 @@ pub fn scan_cached_photos() -> Vec<PhotoItem> {
         }
     }
     items.sort_by(|a, b| b.name.cmp(&a.name));
-    items.truncate(16);
+    items.truncate(24);
     items
 }
 
@@ -350,33 +428,80 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
 
 fn parse_sync_payload(text: &str, peer_ip: &str, state: &Arc<Mutex<PhoneState>>) {
     let (mut name, mut battery, mut charging) = (String::new(), -1, false);
-    let (mut notifs, mut messages, mut calls) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut dnd, mut ringer) = (false, String::from("Sound"));
+    let mut media = MediaState::default();
+    let (mut notifs, mut messages, mut calls, mut contacts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("name=") { name = v.trim().to_string(); }
         else if let Some(v) = line.strip_prefix("battery=") { if let Ok(n) = v.trim().parse::<i32>() { battery = n.clamp(0, 100); } }
         else if let Some(v) = line.strip_prefix("charging=") { charging = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"); }
-        else if let Some(v) = line.strip_prefix("notif=") {
-            let p: Vec<&str> = v.splitn(4, '\t').collect();
-            if p.len() == 4 { notifs.push(NotificationItem { key: p[0].trim().into(), app: p[1].trim().into(), title: p[2].trim().into(), body: p[3].trim().into() }); }
-            else if p.len() == 3 { notifs.push(NotificationItem { key: String::new(), app: p[0].trim().into(), title: p[1].trim().into(), body: p[2].trim().into() }); }
-        } else if let Some(v) = line.strip_prefix("sms=") {
+        else if let Some(v) = line.strip_prefix("dnd=") { dnd = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"); }
+        else if let Some(v) = line.strip_prefix("ringer=") {
+            let r = v.trim();
+            if !r.is_empty() { ringer = r.to_string(); }
+        } else if let Some(v) = line.strip_prefix("media=") {
             let p: Vec<&str> = v.splitn(4, '\t').collect();
             if p.len() == 4 {
+                media = MediaState {
+                    playing: p[0].trim() == "1",
+                    app: p[1].trim().to_string(),
+                    title: p[2].trim().to_string(),
+                    artist: p[3].trim().to_string(),
+                };
+            }
+        } else if let Some(v) = line.strip_prefix("notif=") {
+            let p: Vec<&str> = v.splitn(6, '\t').collect();
+            if p.len() >= 6 {
+                notifs.push(NotificationItem {
+                    key: p[0].trim().into(), app: p[1].trim().into(), title: p[2].trim().into(),
+                    body: p[3].trim().into(), can_reply: p[4].trim() == "1", time_str: p[5].trim().into(),
+                });
+            } else if p.len() == 4 {
+                notifs.push(NotificationItem {
+                    key: p[0].trim().into(), app: p[1].trim().into(), title: p[2].trim().into(),
+                    body: p[3].trim().into(), can_reply: false, time_str: String::new(),
+                });
+            } else if p.len() == 3 {
+                notifs.push(NotificationItem {
+                    key: String::new(), app: p[0].trim().into(), title: p[1].trim().into(),
+                    body: p[2].trim().into(), can_reply: false, time_str: String::new(),
+                });
+            }
+        } else if let Some(v) = line.strip_prefix("sms=") {
+            let p: Vec<&str> = v.splitn(5, '\t').collect();
+            if p.len() >= 4 {
                 let address = p[0].trim().to_string();
                 let sender = if p[1].trim().is_empty() { address.clone() } else { p[1].trim().to_string() };
                 let is_me = p[2].trim() == "1";
                 let body = p[3].trim().to_string();
-                if !address.is_empty() && !body.is_empty() { messages.push(MessageItem { address, sender, body, is_me }); }
+                let time_str = if p.len() >= 5 { p[4].trim().to_string() } else { String::new() };
+                if !address.is_empty() && !body.is_empty() {
+                    messages.push(MessageItem { address, sender, body, is_me, time_str });
+                }
             }
         } else if let Some(v) = line.strip_prefix("call=") {
-            let p: Vec<&str> = v.splitn(4, '\t').collect();
-            if p.len() == 4 {
+            let p: Vec<&str> = v.splitn(5, '\t').collect();
+            if p.len() >= 4 {
                 let number = p[0].trim().to_string();
                 let cname = if p[1].trim().is_empty() { number.clone() } else { p[1].trim().to_string() };
-                if !number.is_empty() { calls.push(CallItem { number, name: cname, call_type: p[2].trim().into(), duration_s: p[3].trim().parse().unwrap_or(0) }); }
+                let time_str = if p.len() >= 5 { p[4].trim().to_string() } else { String::new() };
+                if !number.is_empty() {
+                    calls.push(CallItem { number, name: cname, call_type: p[2].trim().into(), duration_s: p[3].trim().parse().unwrap_or(0), time_str });
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("contact=") {
+            let p: Vec<&str> = v.splitn(2, '\t').collect();
+            if p.len() == 2 {
+                let cname = p[0].trim().to_string();
+                let cnum = p[1].trim().to_string();
+                if !cname.is_empty() && !cnum.is_empty() {
+                    contacts.push(ContactItem { name: cname, number: cnum });
+                }
             }
         }
     }
+
     if let Ok(mut s) = state.lock() {
         s.transport = Transport::WifiApp;
         if !name.is_empty() { s.device_name = name; }
@@ -384,9 +509,15 @@ fn parse_sync_payload(text: &str, peer_ip: &str, state: &Arc<Mutex<PhoneState>>)
         s.wifi_last_seen = Some(Instant::now());
         if battery >= 0 { s.battery_pct = battery; }
         s.charging = charging;
+        s.dnd_enabled = dnd;
+        s.ringer_mode = ringer;
+        s.media = media;
         s.notifications = notifs;
         s.messages = messages;
         s.calls = calls;
+        if !contacts.is_empty() {
+            s.contacts = contacts;
+        }
         s.status_line = format!("Connected over Wi-Fi ({peer_ip})");
     }
 }
@@ -471,9 +602,9 @@ pub fn action_send_sms(state: &Arc<Mutex<PhoneState>>, number: &str, body: &str)
     if queue_wifi_cmd(state, format!("sms:{num}\t{msg}")) {
         if let Ok(mut s) = state.lock() {
             let sender = s.messages.iter().find(|m| norm_addr(&m.address) == norm_addr(num)).map(|m| m.sender.clone()).unwrap_or_else(|| num.into());
-            s.messages.insert(0, MessageItem { address: num.into(), sender, body: msg, is_me: true });
+            s.messages.insert(0, MessageItem { address: num.into(), sender, body: msg, is_me: true, time_str: "Now".into() });
         }
-        return format!("Sent SMS to {num}!");
+        return format!("Sent SMS to {num}");
     }
     "Connect PhoneLink Companion over Wi-Fi to send SMS".into()
 }
@@ -491,6 +622,61 @@ pub fn action_dismiss_notif(state: &Arc<Mutex<PhoneState>>, key: &str) -> String
         return "Dismissed notification".into();
     }
     "Connect over Wi-Fi to dismiss notifications".into()
+}
+
+pub fn action_clear_all_notifs(state: &Arc<Mutex<PhoneState>>) -> String {
+    if queue_wifi_cmd(state, "clear_notifs".into()) {
+        if let Ok(mut s) = state.lock() { s.notifications.clear(); }
+        return "Cleared all notifications".into();
+    }
+    "Connect over Wi-Fi to clear notifications".into()
+}
+
+pub fn action_reply_notif(state: &Arc<Mutex<PhoneState>>, key: &str, reply: &str) -> String {
+    let text = reply.trim().replace(['\t', '\r', '\n'], " ");
+    if key.is_empty() || text.is_empty() { return "Type a reply first".into(); }
+    if queue_wifi_cmd(state, format!("reply:{key}\t{text}")) {
+        return "Sent reply to notification".into();
+    }
+    "Connect over Wi-Fi to reply".into()
+}
+
+pub fn action_toggle_dnd(state: &Arc<Mutex<PhoneState>>) -> String {
+    if queue_wifi_cmd(state, "dnd:toggle".into()) {
+        if let Ok(mut s) = state.lock() {
+            s.dnd_enabled = !s.dnd_enabled;
+            return if s.dnd_enabled { "Do Not Disturb: On".into() } else { "Do Not Disturb: Off".into() };
+        }
+    }
+    "Connect over Wi-Fi to toggle Do Not Disturb".into()
+}
+
+pub fn action_cycle_ringer(state: &Arc<Mutex<PhoneState>>) -> String {
+    if queue_wifi_cmd(state, "ringer:cycle".into()) {
+        if let Ok(mut s) = state.lock() {
+            s.ringer_mode = match s.ringer_mode.as_str() {
+                "Sound" => "Vibrate".into(),
+                "Vibrate" => "Silent".into(),
+                _ => "Sound".into(),
+            };
+            return format!("Ringer: {}", s.ringer_mode);
+        }
+    }
+    "Connect over Wi-Fi to change ringer".into()
+}
+
+pub fn action_media_cmd(state: &Arc<Mutex<PhoneState>>, which: &str) -> String {
+    if queue_wifi_cmd(state, format!("media:{which}")) {
+        if which == "play_pause" {
+            if let Ok(mut s) = state.lock() { s.media.playing = !s.media.playing; }
+        }
+        return match which {
+            "prev" => "Previous track".into(),
+            "next" => "Next track".into(),
+            _ => "Play / Pause".into(),
+        };
+    }
+    "Connect over Wi-Fi for media controls".into()
 }
 
 pub fn action_push_file(state: &Arc<Mutex<PhoneState>>, path: &str) -> String {

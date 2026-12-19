@@ -1,46 +1,25 @@
 use std::collections::HashMap;
 use std::ptr;
 
-use crate::phone::{PhoneState, Transport};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Graphics::GdiPlus::*;
 
-use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject, HDC,
-    SRCCOPY,
-};
-use windows_sys::Win32::Graphics::GdiPlus::{
-    CombineModeReplace, GdipAddPathArc, GdipClosePathFigure, GdipCreateFont,
-    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
-    GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
-    GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectRect, GdipDrawLine, GdipDrawPath,
-    GdipDrawString, GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipFillRectangle,
-    GdipGetImageHeight, GdipGetImageWidth, GdipLoadImageFromFile, GdipMeasureString, GdipResetClip,
-    GdipScaleWorldTransform, GdipSetClipPath, GdipSetClipRect, GdipSetInterpolationMode,
-    GdipSetSmoothingMode, GdipSetStringFormatAlign, GdipSetStringFormatLineAlign,
-    GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpBrush, GpGraphics, GpImage, GpPath, InterpolationModeHighQualityBicubic,
-    MatrixOrderPrepend, PointF, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
-    StringAlignmentNear, StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit,
-    UnitPixel,
-};
-
-pub const TOP_H: f32 = 48.0;
-pub const RAIL_W: f32 = 52.0;
-pub const LIST_W: f32 = 312.0;
+use crate::phone::{norm_addr, ContactItem, PhoneState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppTab {
+    Notifications,
     Messages,
     Calls,
+    Contacts,
     Photos,
-    Notifications,
-    Tools,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FocusField {
     None,
-    SearchMessages,
+    Search,
+    NotifReply,
     SmsTo,
     SmsBody,
     CallNumber,
@@ -48,29 +27,53 @@ pub enum FocusField {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ControlId {
+    // Sidebar nav
+    TabNotifications,
     TabMessages,
     TabCalls,
+    TabContacts,
     TabPhotos,
-    TabNotifications,
-    TabTools,
-    SendFile,
-    SendClipboard,
-    Screenshot,
-    RingPhone,
-    Refresh,
-    OpenFullApp,
+    // Sidebar 2x3 quick tiles
+    TileDnd,
+    TileRinger,
+    TileClipboard,
+    TileFindPhone,
+    TileSendFiles,
+    TileScreenshot,
+    // Sidebar Now Playing
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    // Master list & detail actions
     SearchInput,
-    SmsToInput,
-    SmsBodyInput,
-    SmsSendBtn,
+    ClearAllNotifs,
+    NotifRow(usize),
+    NotifPinBtn,
+    NotifDismissBtn,
+    NotifReplyInput,
+    NotifReplySendBtn,
     SmsNewBtn,
     SmsRow(usize),
+    SmsToInput,
+    SmsBodyInput,
+    SmsAttachBtn,
+    SmsSendBtn,
     HeaderCallBtn,
+    CallRow(usize),
+    CallDialpadToggle,
     CallNumberInput,
     CallDialBtn,
-    CallRow(usize),
+    CallDetailCallBtn,
+    CallDetailMsgBtn,
+    CallDetailCopyBtn,
+    DialKey(char),
+    ContactRow(usize),
+    ContactCallBtn,
+    ContactMsgBtn,
     PhotoTile(usize),
-    DismissNotif(usize),
+    // Side-pane specific
+    OpenFullApp,
+    Refresh,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,197 +92,295 @@ impl HitRect {
 }
 
 pub struct UiState {
-    pub pane_mode: bool,
     pub width: i32,
     pub height: i32,
     pub phys_width: i32,
     pub phys_height: i32,
     pub dpi_scale: f32,
+    pub pane_mode: bool,
     pub active_tab: AppTab,
+    pub hover_id: Option<ControlId>,
     pub focus: FocusField,
     pub search_query: String,
+    pub selected_notif_key: String,
+    pub notif_reply_text: String,
+    pub selected_thread: String,
     pub sms_to: String,
     pub sms_body: String,
-    pub selected_thread: String,
+    pub selected_call_number: String,
+    pub show_dialpad: bool,
     pub call_number: String,
-    pub threads_scroll: f32,
+    pub selected_contact_idx: usize,
+    pub list_scroll: f32,
     pub chat_scroll: f32,
-    pub hover_id: Option<ControlId>,
     pub toast: String,
     pub photo_cache: HashMap<String, *mut GpImage>,
-}
-
-impl Drop for UiState {
-    fn drop(&mut self) {
-        for (_, img) in self.photo_cache.drain() {
-            if !img.is_null() {
-                unsafe { GdipDisposeImage(img); }
-            }
-        }
-    }
 }
 
 impl UiState {
     pub fn new(pane_mode: bool) -> Self {
         Self {
-            pane_mode,
-            width: if pane_mode { 310 } else { 1040 },
-            height: if pane_mode { 640 } else { 680 },
-            phys_width: if pane_mode { 310 } else { 1040 },
-            phys_height: if pane_mode { 640 } else { 680 },
+            width: if pane_mode { 316 } else { 1080 },
+            height: if pane_mode { 640 } else { 700 },
+            phys_width: if pane_mode { 316 } else { 1080 },
+            phys_height: if pane_mode { 640 } else { 700 },
             dpi_scale: 1.0,
+            pane_mode,
             active_tab: AppTab::Messages,
+            hover_id: None,
             focus: FocusField::None,
             search_query: String::new(),
+            selected_notif_key: String::new(),
+            notif_reply_text: String::new(),
+            selected_thread: String::new(),
             sms_to: String::new(),
             sms_body: String::new(),
-            selected_thread: String::new(),
+            selected_call_number: String::new(),
+            show_dialpad: false,
             call_number: String::new(),
-            threads_scroll: 0.0,
+            selected_contact_idx: 0,
+            list_scroll: 0.0,
             chat_scroll: 0.0,
-            hover_id: None,
             toast: String::new(),
             photo_cache: HashMap::new(),
         }
     }
 
-    pub fn filtered_threads(&self, phone: &PhoneState) -> Vec<(String, String, String)> {
-        let all = phone.sms_threads();
-        let q = self.search_query.trim().to_lowercase();
-        if q.is_empty() { return all; }
-        all.into_iter()
-            .filter(|(a, s, b)| a.to_lowercase().contains(&q) || s.to_lowercase().contains(&q) || b.to_lowercase().contains(&q))
-            .collect()
-    }
-
     pub fn get_or_load_photo(&mut self, path: &str) -> *mut GpImage {
-        if let Some(&img) = self.photo_cache.get(path) { return img; }
+        if let Some(&img) = self.photo_cache.get(path) {
+            return img;
+        }
         let w = wide_str(path);
         let mut img: *mut GpImage = ptr::null_mut();
-        unsafe { let _ = GdipLoadImageFromFile(w.as_ptr(), &mut img); }
-        self.photo_cache.insert(path.to_string(), img);
+        unsafe {
+            GdipLoadImageFromFile(w.as_ptr(), &mut img);
+        }
+        if !img.is_null() {
+            self.photo_cache.insert(path.to_string(), img);
+        }
         img
     }
 
+    pub fn filtered_threads(&self, phone: &PhoneState) -> Vec<(String, String, String, String)> {
+        let q = self.search_query.trim().to_lowercase();
+        let all = phone.sms_threads();
+        if q.is_empty() || self.active_tab != AppTab::Messages {
+            return all;
+        }
+        all.into_iter()
+            .filter(|(addr, sender, body, _)| {
+                addr.to_lowercase().contains(&q)
+                    || sender.to_lowercase().contains(&q)
+                    || body.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    pub fn filtered_contacts<'a>(&self, phone: &'a PhoneState) -> Vec<&'a ContactItem> {
+        let q = self.search_query.trim().to_lowercase();
+        if q.is_empty() || self.active_tab != AppTab::Contacts {
+            return phone.contacts.iter().collect();
+        }
+        phone
+            .contacts
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains(&q) || c.number.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    pub fn ordered_notifs(&self, phone: &PhoneState) -> Vec<usize> {
+        let mut pinned = Vec::new();
+        let mut rest = Vec::new();
+        for (i, n) in phone.notifications.iter().enumerate() {
+            if phone.is_pinned(&n.key) {
+                pinned.push(i);
+            } else {
+                rest.push(i);
+            }
+        }
+        pinned.extend(rest);
+        pinned
+    }
+
     pub fn layout_hits(&self, phone: &PhoneState) -> Vec<HitRect> {
-        let mut hits = Vec::with_capacity(64);
+        let mut hits = Vec::new();
         let w = self.width as f32;
         let h = self.height as f32;
 
         if self.pane_mode {
-            let pad = 16.0;
-            let gap = 8.0;
-            let bw = (w - pad * 2.0 - gap) * 0.5;
-            let bh = 38.0;
-            let y0 = 112.0;
-            hits.push(HitRect { id: ControlId::SendFile, x: pad, y: y0, w: bw, h: bh });
-            hits.push(HitRect { id: ControlId::SendClipboard, x: pad + bw + gap, y: y0, w: bw, h: bh });
-            hits.push(HitRect { id: ControlId::Screenshot, x: pad, y: y0 + bh + gap, w: bw, h: bh });
-            hits.push(HitRect { id: ControlId::RingPhone, x: pad + bw + gap, y: y0 + bh + gap, w: bw, h: bh });
+            // 2x2 Quick Tiles in WinRust side pane
+            let tw = (w - 36.0) * 0.5;
+            let ty = 74.0;
+            hits.push(HitRect { id: ControlId::TileDnd, x: 14.0, y: ty, w: tw, h: 42.0 });
+            hits.push(HitRect { id: ControlId::TileRinger, x: 22.0 + tw, y: ty, w: tw, h: 42.0 });
+            hits.push(HitRect { id: ControlId::TileFindPhone, x: 14.0, y: ty + 48.0, w: tw, h: 42.0 });
+            hits.push(HitRect { id: ControlId::TileSendFiles, x: 22.0 + tw, y: ty + 48.0, w: tw, h: 42.0 });
 
-            let notif_top = 206.0;
-            let list_bot = h - 76.0;
-            let mut ny = notif_top + 30.0;
-            for (i, n) in phone.notifications.iter().enumerate() {
-                if ny + 56.0 > list_bot { break; }
-                if !n.key.is_empty() {
-                    hits.push(HitRect { id: ControlId::DismissNotif(i), x: w - 42.0, y: ny + 4.0, w: 22.0, h: 22.0 });
-                }
-                ny += 58.0;
-            }
+            // Media buttons in side pane
+            let my = h - 108.0;
+            hits.push(HitRect { id: ControlId::MediaPrev, x: w * 0.5 - 52.0, y: my + 24.0, w: 30.0, h: 24.0 });
+            hits.push(HitRect { id: ControlId::MediaPlayPause, x: w * 0.5 - 15.0, y: my + 24.0, w: 30.0, h: 24.0 });
+            hits.push(HitRect { id: ControlId::MediaNext, x: w * 0.5 + 22.0, y: my + 24.0, w: 30.0, h: 24.0 });
 
-            let fy = h - 48.0;
-            hits.push(HitRect { id: ControlId::OpenFullApp, x: pad, y: fy, w: w - pad * 2.0 - 82.0, h: 34.0 });
-            hits.push(HitRect { id: ControlId::Refresh, x: w - pad - 74.0, y: fy, w: 74.0, h: 34.0 });
+            // Bottom Open App + Refresh
+            hits.push(HitRect { id: ControlId::OpenFullApp, x: 14.0, y: h - 46.0, w: w - 68.0, h: 34.0 });
+            hits.push(HitRect { id: ControlId::Refresh, x: w - 48.0, y: h - 46.0, w: 34.0, h: 34.0 });
             return hits;
         }
 
-        hits.push(HitRect { id: ControlId::TabMessages, x: RAIL_W + 12.0, y: 6.0, w: 108.0, h: 38.0 });
-        hits.push(HitRect { id: ControlId::TabCalls, x: RAIL_W + 128.0, y: 6.0, w: 76.0, h: 38.0 });
-        hits.push(HitRect { id: ControlId::TabPhotos, x: RAIL_W + 212.0, y: 6.0, w: 86.0, h: 38.0 });
-        hits.push(HitRect { id: ControlId::TabTools, x: RAIL_W + 306.0, y: 6.0, w: 76.0, h: 38.0 });
-        hits.push(HitRect { id: ControlId::Refresh, x: w - 44.0, y: 8.0, w: 34.0, h: 32.0 });
-        hits.push(HitRect { id: ControlId::TabNotifications, x: 4.0, y: TOP_H + 8.0, w: RAIL_W - 8.0, h: h - TOP_H - 16.0 });
+        // === 3-Column Full App Layout ===
+        const SIDE_W: f32 = 236.0;
+        const LIST_W: f32 = 272.0;
 
-        let body_x = RAIL_W;
-        let body_w = (w - body_x).max(300.0);
+        // 1. Left Sidebar: 2x3 Quick Control Tiles
+        let tile_w = (SIDE_W - 32.0) * 0.5;
+        let tile_h = 44.0;
+        let tile_y0 = 76.0;
+        let tiles = [
+            (ControlId::TileDnd, 0, 0),
+            (ControlId::TileRinger, 1, 0),
+            (ControlId::TileClipboard, 0, 1),
+            (ControlId::TileFindPhone, 1, 1),
+            (ControlId::TileSendFiles, 0, 2),
+            (ControlId::TileScreenshot, 1, 2),
+        ];
+        for (id, col, row) in tiles {
+            let tx = 12.0 + col as f32 * (tile_w + 8.0);
+            let ty = tile_y0 + row as f32 * (tile_h + 7.0);
+            hits.push(HitRect { id, x: tx, y: ty, w: tile_w, h: tile_h });
+        }
+
+        // 2. Left Sidebar: Nav items
+        let nav_y0 = tile_y0 + 3.0 * (tile_h + 7.0) + 14.0;
+        let nav_items = [
+            ControlId::TabNotifications,
+            ControlId::TabMessages,
+            ControlId::TabCalls,
+            ControlId::TabContacts,
+            ControlId::TabPhotos,
+        ];
+        for (i, id) in nav_items.iter().enumerate() {
+            hits.push(HitRect { id: *id, x: 10.0, y: nav_y0 + i as f32 * 34.0, w: SIDE_W - 20.0, h: 30.0 });
+        }
+
+        // 3. Left Sidebar: Bottom Now Playing card buttons
+        let media_y = h - 98.0;
+        let btn_y = media_y + 56.0;
+        let mid_x = SIDE_W * 0.5;
+        hits.push(HitRect { id: ControlId::MediaPrev, x: mid_x - 54.0, y: btn_y, w: 32.0, h: 24.0 });
+        hits.push(HitRect { id: ControlId::MediaPlayPause, x: mid_x - 16.0, y: btn_y, w: 32.0, h: 24.0 });
+        hits.push(HitRect { id: ControlId::MediaNext, x: mid_x + 22.0, y: btn_y, w: 32.0, h: 24.0 });
+
+        // 4. Middle Master List & Right Detail Pane
+        let detail_x = SIDE_W + LIST_W;
+        let detail_w = (w - detail_x).max(320.0);
 
         match self.active_tab {
-            AppTab::Messages => {
-                hits.push(HitRect { id: ControlId::SearchInput, x: body_x + 14.0, y: TOP_H + 14.0, w: LIST_W - 64.0, h: 34.0 });
-                hits.push(HitRect { id: ControlId::SmsNewBtn, x: body_x + LIST_W - 42.0, y: TOP_H + 14.0, w: 32.0, h: 34.0 });
-
-                let threads = self.filtered_threads(phone);
-                let list_top = TOP_H + 84.0;
-                let mut ty = list_top - self.threads_scroll;
-                for (i, _) in threads.iter().enumerate() {
-                    if ty + 68.0 >= list_top && ty <= h {
-                        hits.push(HitRect { id: ControlId::SmsRow(i), x: body_x + 8.0, y: ty, w: LIST_W - 16.0, h: 64.0 });
+            AppTab::Notifications => {
+                hits.push(HitRect { id: ControlId::ClearAllNotifs, x: SIDE_W + LIST_W - 84.0, y: 14.0, w: 72.0, h: 26.0 });
+                let ordered = self.ordered_notifs(phone);
+                let mut ny = 56.0 - self.list_scroll;
+                for (vis_idx, _) in ordered.iter().enumerate() {
+                    if ny + 68.0 > 46.0 && ny < h - 8.0 {
+                        hits.push(HitRect { id: ControlId::NotifRow(vis_idx), x: SIDE_W + 8.0, y: ny, w: LIST_W - 16.0, h: 66.0 });
                     }
-                    ty += 68.0;
+                    ny += 72.0;
                 }
-
-                let cx = body_x + LIST_W;
-                let cw = (w - cx).max(240.0);
+                // Right detail top-right Pin & Dismiss buttons
+                hits.push(HitRect { id: ControlId::NotifPinBtn, x: w - 84.0, y: 14.0, w: 30.0, h: 30.0 });
+                hits.push(HitRect { id: ControlId::NotifDismissBtn, x: w - 46.0, y: 14.0, w: 30.0, h: 30.0 });
+                // Bottom Reply pill
+                hits.push(HitRect { id: ControlId::NotifReplyInput, x: detail_x + 18.0, y: h - 50.0, w: detail_w - 72.0, h: 34.0 });
+                hits.push(HitRect { id: ControlId::NotifReplySendBtn, x: w - 46.0, y: h - 48.0, w: 30.0, h: 30.0 });
+            }
+            AppTab::Messages => {
+                let threads = self.filtered_threads(phone);
+                let mut ry = 54.0 - self.list_scroll;
+                for (i, _) in threads.iter().enumerate() {
+                    if ry + 62.0 > 46.0 && ry < h - 8.0 {
+                        hits.push(HitRect { id: ControlId::SmsRow(i), x: SIDE_W + 8.0, y: ry, w: LIST_W - 16.0, h: 60.0 });
+                    }
+                    ry += 64.0;
+                }
+                // Top-right Compose + Search pill
+                let sw = 200.0f32.min(detail_w * 0.45);
+                hits.push(HitRect { id: ControlId::SmsNewBtn, x: w - sw - 54.0, y: 12.0, w: 30.0, h: 30.0 });
+                hits.push(HitRect { id: ControlId::SearchInput, x: w - sw - 16.0, y: 12.0, w: sw, h: 30.0 });
+                // Contact header: either "To:" input or Call button
                 if self.selected_thread.is_empty() {
-                    hits.push(HitRect { id: ControlId::SmsToInput, x: cx + 20.0, y: TOP_H + 14.0, w: cw - 40.0, h: 36.0 });
+                    hits.push(HitRect { id: ControlId::SmsToInput, x: detail_x + 52.0, y: 60.0, w: detail_w - 76.0, h: 30.0 });
                 } else {
-                    hits.push(HitRect { id: ControlId::HeaderCallBtn, x: w - 62.0, y: TOP_H + 14.0, w: 42.0, h: 34.0 });
+                    hits.push(HitRect { id: ControlId::HeaderCallBtn, x: w - 48.0, y: 60.0, w: 32.0, h: 32.0 });
                 }
-                let comp_y = h - 58.0;
-                hits.push(HitRect { id: ControlId::SmsBodyInput, x: cx + 20.0, y: comp_y, w: cw - 92.0, h: 40.0 });
-                hits.push(HitRect { id: ControlId::SmsSendBtn, x: w - 64.0, y: comp_y, w: 44.0, h: 40.0 });
+                // Bottom composer: + attach, text input, send arrow
+                hits.push(HitRect { id: ControlId::SmsAttachBtn, x: detail_x + 16.0, y: h - 48.0, w: 30.0, h: 30.0 });
+                hits.push(HitRect { id: ControlId::SmsBodyInput, x: detail_x + 54.0, y: h - 50.0, w: detail_w - 108.0, h: 34.0 });
+                hits.push(HitRect { id: ControlId::SmsSendBtn, x: w - 46.0, y: h - 48.0, w: 30.0, h: 30.0 });
             }
             AppTab::Calls => {
-                let mx = body_x + 24.0;
-                let mw = (body_w - 48.0).max(240.0);
-                hits.push(HitRect { id: ControlId::CallNumberInput, x: mx, y: TOP_H + 20.0, w: mw - 104.0, h: 38.0 });
-                hits.push(HitRect { id: ControlId::CallDialBtn, x: mx + mw - 94.0, y: TOP_H + 20.0, w: 94.0, h: 38.0 });
-                let mut cy = TOP_H + 76.0;
+                let mut ry = 54.0 - self.list_scroll;
                 for (i, _) in phone.calls.iter().enumerate() {
-                    if cy + 52.0 > h - 24.0 { break; }
-                    hits.push(HitRect { id: ControlId::CallRow(i), x: mx, y: cy, w: mw, h: 48.0 });
-                    cy += 54.0;
+                    if ry + 56.0 > 46.0 && ry < h - 8.0 {
+                        hits.push(HitRect { id: ControlId::CallRow(i), x: SIDE_W + 8.0, y: ry, w: LIST_W - 16.0, h: 54.0 });
+                    }
+                    ry += 58.0;
+                }
+                // Top-right Dialpad toggle + Search
+                let sw = 190.0f32.min(detail_w * 0.44);
+                hits.push(HitRect { id: ControlId::CallDialpadToggle, x: w - sw - 54.0, y: 12.0, w: 30.0, h: 30.0 });
+                hits.push(HitRect { id: ControlId::SearchInput, x: w - sw - 16.0, y: 12.0, w: sw, h: 30.0 });
+
+                if self.show_dialpad {
+                    let cx = detail_x + detail_w * 0.5;
+                    hits.push(HitRect { id: ControlId::CallNumberInput, x: cx - 120.0, y: 90.0, w: 240.0, h: 38.0 });
+                    let keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'];
+                    for (idx, ch) in keys.iter().enumerate() {
+                        let col = (idx % 3) as f32;
+                        let row = (idx / 3) as f32;
+                        let kx = cx - 96.0 + col * 68.0;
+                        let ky = 152.0 + row * 64.0;
+                        hits.push(HitRect { id: ControlId::DialKey(*ch), x: kx, y: ky, w: 56.0, h: 56.0 });
+                    }
+                    hits.push(HitRect { id: ControlId::CallDialBtn, x: cx - 64.0, y: 420.0, w: 128.0, h: 40.0 });
+                } else {
+                    let cx = detail_x + detail_w * 0.5;
+                    let py = 212.0;
+                    hits.push(HitRect { id: ControlId::CallDetailCallBtn, x: cx - 146.0, y: py, w: 90.0, h: 32.0 });
+                    hits.push(HitRect { id: ControlId::CallDetailMsgBtn, x: cx - 45.0, y: py, w: 96.0, h: 32.0 });
+                    hits.push(HitRect { id: ControlId::CallDetailCopyBtn, x: cx + 62.0, y: py, w: 84.0, h: 32.0 });
                 }
             }
+            AppTab::Contacts => {
+                hits.push(HitRect { id: ControlId::SearchInput, x: SIDE_W + 12.0, y: 48.0, w: LIST_W - 24.0, h: 30.0 });
+                let contacts = self.filtered_contacts(phone);
+                let mut ry = 88.0 - self.list_scroll;
+                for (i, _) in contacts.iter().enumerate() {
+                    if ry + 50.0 > 82.0 && ry < h - 8.0 {
+                        hits.push(HitRect { id: ControlId::ContactRow(i), x: SIDE_W + 8.0, y: ry, w: LIST_W - 16.0, h: 48.0 });
+                    }
+                    ry += 52.0;
+                }
+                let cx = detail_x + detail_w * 0.5;
+                hits.push(HitRect { id: ControlId::ContactCallBtn, x: cx - 102.0, y: 224.0, w: 94.0, h: 34.0 });
+                hits.push(HitRect { id: ControlId::ContactMsgBtn, x: cx + 8.0, y: 224.0, w: 104.0, h: 34.0 });
+            }
             AppTab::Photos => {
-                let mx = body_x + 24.0;
-                let mw = (body_w - 48.0).max(240.0);
+                // Full right area (middle + right merged for wide photo gallery!)
+                let gx = SIDE_W + 20.0;
+                let gw = (w - SIDE_W - 40.0).max(300.0);
                 let cols = 4usize;
                 let gap = 12.0;
-                let tw = (mw - gap * (cols as f32 - 1.0)) / cols as f32;
+                let tw = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
                 let th = tw * 0.78;
                 for (i, _) in phone.photos.iter().enumerate() {
                     let c = i % cols;
                     let r = i / cols;
-                    let x = mx + c as f32 * (tw + gap);
-                    let y = TOP_H + 24.0 + r as f32 * (th + gap);
-                    if y + th > h - 24.0 { break; }
-                    hits.push(HitRect { id: ControlId::PhotoTile(i), x, y, w: tw, h: th });
-                }
-            }
-            AppTab::Notifications => {
-                let mx = body_x + 24.0;
-                let mw = (body_w - 48.0).max(240.0);
-                let mut ny = TOP_H + 24.0;
-                for (i, n) in phone.notifications.iter().enumerate() {
-                    if ny + 62.0 > h - 24.0 { break; }
-                    if !n.key.is_empty() {
-                        hits.push(HitRect { id: ControlId::DismissNotif(i), x: mx + mw - 34.0, y: ny + 6.0, w: 26.0, h: 26.0 });
+                    let x = gx + c as f32 * (tw + gap);
+                    let y = 60.0 + r as f32 * (th + gap) - self.list_scroll;
+                    if y + th > 50.0 && y < h - 12.0 {
+                        hits.push(HitRect { id: ControlId::PhotoTile(i), x, y, w: tw, h: th });
                     }
-                    ny += 66.0;
                 }
-            }
-            AppTab::Tools => {
-                let mx = body_x + 24.0;
-                let mw = (body_w - 48.0).max(240.0);
-                let gap = 12.0;
-                let bw = (mw - gap * 3.0) / 4.0;
-                let by = TOP_H + 28.0;
-                hits.push(HitRect { id: ControlId::SendFile, x: mx, y: by, w: bw, h: 48.0 });
-                hits.push(HitRect { id: ControlId::SendClipboard, x: mx + bw + gap, y: by, w: bw, h: 48.0 });
-                hits.push(HitRect { id: ControlId::Screenshot, x: mx + (bw + gap) * 2.0, y: by, w: bw, h: 48.0 });
-                hits.push(HitRect { id: ControlId::RingPhone, x: mx + (bw + gap) * 3.0, y: by, w: bw, h: 48.0 });
             }
         }
 
@@ -316,21 +417,44 @@ pub fn format_phone(s: &str) -> String {
     else { s.to_string() }
 }
 
+fn format_duration(sec: u64) -> String {
+    if sec == 0 { return String::new(); }
+    format!("{}:{:02}", sec / 60, sec % 60)
+}
+
 fn avatar_color(seed: &str) -> u32 {
     let palette = [
-        argb(255, 14, 134, 212), argb(255, 234, 88, 12), argb(255, 100, 116, 139),
-        argb(255, 217, 119, 6), argb(255, 219, 39, 119), argb(255, 16, 185, 129), argb(255, 139, 92, 246),
+        argb(255, 224, 92, 138), // rose
+        argb(255, 232, 134, 58), // amber
+        argb(255, 114, 184, 198), // teal
+        argb(255, 92, 184, 112), // green
+        argb(255, 114, 146, 214), // periwinkle
+        argb(255, 162, 118, 224), // violet
+        argb(255, 128, 132, 142), // slate
     ];
     let mut h: usize = 5381;
     for b in seed.bytes() { h = h.wrapping_mul(33).wrapping_add(b as usize); }
     palette[h % palette.len()]
 }
 
+fn initials_of(name: &str) -> String {
+    let parts: Vec<&str> = name.split_whitespace().filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        let a = parts[0].chars().find(|c| c.is_alphanumeric()).unwrap_or('#');
+        let b = parts[1].chars().find(|c| c.is_alphanumeric()).unwrap_or('#');
+        format!("{}{}", a.to_uppercase(), b.to_uppercase())
+    } else if let Some(first) = name.chars().find(|c| c.is_alphabetic()) {
+        first.to_uppercase().to_string()
+    } else {
+        "#".to_string()
+    }
+}
+
 unsafe fn make_round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
     let r = r.min(w * 0.5).min(h * 0.5).max(0.5);
     let d = r * 2.0;
-    let mut path = ptr::null_mut();
-    GdipCreatePath(0, &mut path);
+    let mut path: *mut GpPath = ptr::null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
     if !path.is_null() {
         GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
         GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
@@ -341,458 +465,647 @@ unsafe fn make_round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath
     path
 }
 
-unsafe fn fill_rect(g: *mut GpGraphics, color: u32, x: f32, y: f32, w: f32, h: f32) {
-    let mut b = ptr::null_mut();
-    GdipCreateSolidFill(color, &mut b);
-    if !b.is_null() { GdipFillRectangle(g, b as *mut GpBrush, x, y, w, h); GdipDeleteBrush(b as *mut GpBrush); }
-}
-
 unsafe fn fill_round_rect(g: *mut GpGraphics, color: u32, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let path = make_round_rect(x, y, w, h, r);
     if path.is_null() { return; }
-    let mut b = ptr::null_mut();
-    GdipCreateSolidFill(color, &mut b);
-    if !b.is_null() { GdipFillPath(g, b as *mut GpBrush, path); GdipDeleteBrush(b as *mut GpBrush); }
+    let mut brush: *mut GpSolidFill = ptr::null_mut();
+    GdipCreateSolidFill(color, &mut brush);
+    if !brush.is_null() { GdipFillPath(g, brush as *mut GpBrush, path); GdipDeleteBrush(brush as *mut GpBrush); }
     GdipDeletePath(path);
 }
 
 unsafe fn stroke_round_rect(g: *mut GpGraphics, color: u32, width: f32, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let path = make_round_rect(x, y, w, h, r);
     if path.is_null() { return; }
-    let mut pen = ptr::null_mut();
+    let mut pen: *mut GpPen = ptr::null_mut();
     GdipCreatePen1(color, width, UnitPixel, &mut pen);
     if !pen.is_null() { GdipDrawPath(g, pen, path); GdipDeletePen(pen); }
     GdipDeletePath(path);
 }
 
-unsafe fn fill_circle(g: *mut GpGraphics, color: u32, cx: f32, cy: f32, radius: f32) {
-    let mut b = ptr::null_mut();
-    GdipCreateSolidFill(color, &mut b);
-    if !b.is_null() { GdipFillEllipse(g, b as *mut GpBrush, cx - radius, cy - radius, radius * 2.0, radius * 2.0); GdipDeleteBrush(b as *mut GpBrush); }
+unsafe fn fill_rect(g: *mut GpGraphics, color: u32, x: f32, y: f32, w: f32, h: f32) {
+    let mut brush: *mut GpSolidFill = ptr::null_mut();
+    GdipCreateSolidFill(color, &mut brush);
+    if !brush.is_null() { GdipFillRectangle(g, brush as *mut GpBrush, x, y, w, h); GdipDeleteBrush(brush as *mut GpBrush); }
 }
 
-unsafe fn draw_avatar(g: *mut GpGraphics, cx: f32, cy: f32, radius: f32, label: &str) {
-    fill_circle(g, avatar_color(label), cx, cy, radius);
-    let initials: String = label.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphabetic())).take(2).map(|c| c.to_ascii_uppercase()).collect();
-    if !initials.is_empty() {
-        draw_text(g, &initials, radius * 0.78, true, argb(255, 255, 255, 255), cx - radius, cy - radius, radius * 2.0, radius * 2.0, true);
-    } else {
-        let white = argb(255, 245, 245, 250);
-        fill_circle(g, white, cx, cy - radius * 0.24, radius * 0.26);
-        let mut pen = ptr::null_mut();
-        GdipCreatePen1(white, 1.5, UnitPixel, &mut pen);
-        if !pen.is_null() {
-            let mut path = ptr::null_mut();
-            GdipCreatePath(0, &mut path);
-            if !path.is_null() {
-                GdipAddPathArc(path, cx - radius * 0.48, cy + radius * 0.04, radius * 0.96, radius * 0.86, 195.0, 150.0);
-                GdipDrawPath(g, pen, path);
-                GdipDeletePath(path);
-            }
-            GdipDeletePen(pen);
-        }
+unsafe fn fill_ellipse(g: *mut GpGraphics, color: u32, x: f32, y: f32, w: f32, h: f32) {
+    let mut brush: *mut GpSolidFill = ptr::null_mut();
+    GdipCreateSolidFill(color, &mut brush);
+    if !brush.is_null() { GdipFillEllipse(g, brush as *mut GpBrush, x, y, w, h); GdipDeleteBrush(brush as *mut GpBrush); }
+}
+
+unsafe fn draw_avatar(g: *mut GpGraphics, cx: f32, cy: f32, r: f32, seed: &str) {
+    fill_ellipse(g, avatar_color(seed), cx - r, cy - r, r * 2.0, r * 2.0);
+    let init = initials_of(seed);
+    let fs = (r * 0.78).clamp(11.0, 26.0);
+    draw_text(g, &init, fs, true, argb(255, 255, 255, 255), cx - r, cy - r, r * 2.0, r * 2.0, true);
+}
+
+unsafe fn draw_app_badge(g: *mut GpGraphics, x: f32, y: f32, sz: f32, app: &str) {
+    fill_round_rect(g, avatar_color(app), x, y, sz, sz, sz * 0.28);
+    let init = app.chars().find(|c| c.is_alphabetic()).unwrap_or('•').to_uppercase().to_string();
+    draw_text(g, &init, sz * 0.56, true, argb(255, 255, 255, 255), x, y, sz, sz, true);
+}
+
+unsafe fn draw_text_align(g: *mut GpGraphics, text: &str, size_px: f32, bold: bool, color: u32, x: f32, y: f32, w: f32, h: f32, align: i32, wrap: bool) {
+    if text.is_empty() || w <= 1.0 || h <= 1.0 { return; }
+    let fam_w = wide_str("Segoe UI");
+    let mut fam: *mut GpFontFamily = ptr::null_mut();
+    GdipCreateFontFamilyFromName(fam_w.as_ptr(), ptr::null_mut(), &mut fam);
+    if fam.is_null() { return; }
+    let mut font: *mut GpFont = ptr::null_mut();
+    GdipCreateFont(fam, size_px, if bold { 1 } else { 0 }, UnitPixel, &mut font);
+    let mut fmt: *mut GpStringFormat = ptr::null_mut();
+    GdipCreateStringFormat(if wrap { 0 } else { 0x0000_1000 }, 0, &mut fmt);
+    if !fmt.is_null() {
+        GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
+        GdipSetStringFormatAlign(fmt, align);
+        GdipSetStringFormatLineAlign(fmt, if wrap { StringAlignmentNear } else { StringAlignmentCenter });
     }
+    let mut brush: *mut GpSolidFill = ptr::null_mut();
+    GdipCreateSolidFill(color, &mut brush);
+    if !font.is_null() && !brush.is_null() {
+        let tw = wide_str(text);
+        let rect = RectF { X: x, Y: y, Width: w, Height: h };
+        GdipDrawString(g, tw.as_ptr(), (tw.len() - 1) as i32, font, &rect, fmt, brush as *mut GpBrush);
+    }
+    if !brush.is_null() { GdipDeleteBrush(brush as *mut GpBrush); }
+    if !fmt.is_null() { GdipDeleteStringFormat(fmt); }
+    if !font.is_null() { GdipDeleteFont(font); }
+    GdipDeleteFontFamily(fam);
 }
 
-unsafe fn draw_send_icon(g: *mut GpGraphics, cx: f32, cy: f32, color: u32) {
-    let pts = [PointF { X: cx - 7.0, Y: cy - 6.0 }, PointF { X: cx + 8.0, Y: cy }, PointF { X: cx - 7.0, Y: cy + 6.0 }, PointF { X: cx - 4.0, Y: cy }];
-    let mut b = ptr::null_mut();
-    GdipCreateSolidFill(color, &mut b);
-    if !b.is_null() { GdipFillPolygon(g, b as *mut GpBrush, pts.as_ptr(), 4, 0); GdipDeleteBrush(b as *mut GpBrush); }
+unsafe fn draw_text(g: *mut GpGraphics, text: &str, size_px: f32, bold: bool, color: u32, x: f32, y: f32, w: f32, h: f32, center: bool) {
+    draw_text_align(g, text, size_px, bold, color, x, y, w, h, if center { StringAlignmentCenter } else { StringAlignmentNear }, false);
 }
 
-unsafe fn draw_image_cover(g: *mut GpGraphics, img: *mut GpImage, dx: f32, dy: f32, dw: f32, dh: f32, rad: f32) {
-    if img.is_null() { return; }
+unsafe fn draw_text_right(g: *mut GpGraphics, text: &str, size_px: f32, bold: bool, color: u32, x: f32, y: f32, w: f32, h: f32) {
+    draw_text_align(g, text, size_px, bold, color, x, y, w, h, StringAlignmentFar, false);
+}
+
+unsafe fn draw_text_wrap(g: *mut GpGraphics, text: &str, size_px: f32, bold: bool, color: u32, x: f32, y: f32, w: f32, h: f32) {
+    draw_text_align(g, text, size_px, bold, color, x, y, w, h, StringAlignmentNear, true);
+}
+
+unsafe fn draw_image_cover(g: *mut GpGraphics, img: *mut GpImage, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let (mut iw, mut ih) = (0u32, 0u32);
     GdipGetImageWidth(img, &mut iw);
     GdipGetImageHeight(img, &mut ih);
     if iw == 0 || ih == 0 { return; }
-    let (sw, sh) = (iw as f32, ih as f32);
-    let (ta, sa) = (dw / dh.max(1.0), sw / sh.max(1.0));
-    let (sx, sy, cw, ch) = if sa > ta { let cw = sh * ta; ((sw - cw) * 0.5, 0.0, cw, sh) } else { let ch = sw / ta; (0.0, (sh - ch) * 0.5, sw, ch) };
-    let clip = make_round_rect(dx, dy, dw, dh, rad);
-    if !clip.is_null() {
-        GdipSetClipPath(g, clip, CombineModeReplace);
-        GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-        GdipDrawImageRectRect(g, img, dx, dy, dw, dh, sx, sy, cw, ch, UnitPixel, ptr::null(), 0, ptr::null_mut());
-        GdipResetClip(g);
-        GdipDeletePath(clip);
-    }
+    let path = make_round_rect(x, y, w, h, r);
+    if path.is_null() { return; }
+    let mut state = 0u32;
+    GdipSaveGraphics(g, &mut state);
+    GdipSetClipPath(g, path, CombineModeIntersect);
+    let scale = (w / iw as f32).max(h / ih as f32);
+    let (dw, dh) = (iw as f32 * scale, ih as f32 * scale);
+    GdipDrawImageRect(g, img, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh);
+    GdipRestoreGraphics(g, state);
+    GdipDeletePath(path);
 }
 
-unsafe fn draw_phone_icon(g: *mut GpGraphics, cx: f32, cy: f32, color: u32) {
-    stroke_round_rect(g, color, 1.6, cx - 7.5, cy - 12.0, 15.0, 24.0, 3.0);
-    let mut pen = ptr::null_mut();
-    GdipCreatePen1(color, 1.4, UnitPixel, &mut pen);
-    if !pen.is_null() { GdipDrawLine(g, pen, cx - 2.5, cy + 8.0, cx + 2.5, cy + 8.0); GdipDeletePen(pen); }
+unsafe fn draw_phone_mini_icon(g: *mut GpGraphics, x: f32, y: f32) {
+    // Mini smartphone with wallpaper preview (just like nnnlog/phone-link!)
+    fill_round_rect(g, argb(255, 22, 24, 28), x, y, 24.0, 40.0, 5.0);
+    stroke_round_rect(g, argb(180, 180, 190, 204), 1.2, x, y, 24.0, 40.0, 5.0);
+    fill_round_rect(g, argb(255, 118, 182, 232), x + 2.5, y + 3.0, 19.0, 22.0, 3.0);
+    fill_round_rect(g, argb(255, 86, 152, 92), x + 2.5, y + 21.0, 19.0, 16.0, 3.0);
+    fill_ellipse(g, argb(255, 245, 235, 180), x + 13.0, y + 6.0, 5.0, 5.0);
 }
 
-unsafe fn draw_battery(g: *mut GpGraphics, x: f32, y: f32, pct: i32, charging: bool) {
-    let color = if charging { argb(255, 74, 222, 128) } else if (0..=20).contains(&pct) { argb(255, 248, 113, 113) } else { argb(255, 226, 232, 240) };
-    stroke_round_rect(g, color, 1.3, x, y, 22.0, 11.0, 2.5);
-    fill_rect(g, color, x + 23.0, y + 3.0, 2.0, 5.0);
-    if pct >= 0 { fill_round_rect(g, color, x + 2.0, y + 2.0, ((pct.clamp(0, 100) as f32 / 100.0) * 18.0).max(1.5), 7.0, 1.2); }
-}
-
-unsafe fn draw_text(g: *mut GpGraphics, text: &str, size: f32, bold: bool, color: u32, x: f32, y: f32, w: f32, h: f32, center: bool) {
-    let fam_name = wide_str("Segoe UI");
-    let mut family = ptr::null_mut();
-    GdipCreateFontFamilyFromName(fam_name.as_ptr(), ptr::null_mut(), &mut family);
-    if family.is_null() { return; }
-    let mut font = ptr::null_mut();
-    GdipCreateFont(family, size, if bold { 1 } else { 0 }, UnitPixel, &mut font);
-    let mut fmt = ptr::null_mut();
-    GdipCreateStringFormat(0, 0, &mut fmt);
-    if !fmt.is_null() {
-        GdipSetStringFormatAlign(fmt, if center { StringAlignmentCenter } else { StringAlignmentNear });
-        GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
-        GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
-    }
-    let mut brush = ptr::null_mut();
-    GdipCreateSolidFill(color, &mut brush);
-    let rect = RectF { X: x, Y: y, Width: w, Height: h };
-    let wtext = wide_str(text);
-    if !font.is_null() && !brush.is_null() { GdipDrawString(g, wtext.as_ptr(), (wtext.len() - 1) as i32, font, &rect, fmt, brush as *mut GpBrush); }
-    if !brush.is_null() { GdipDeleteBrush(brush as *mut GpBrush); }
-    if !fmt.is_null() { GdipDeleteStringFormat(fmt); }
-    if !font.is_null() { GdipDeleteFont(font); }
-    GdipDeleteFontFamily(family);
-}
-
-unsafe fn measure_wrapped(g: *mut GpGraphics, text: &str, size: f32, max_w: f32) -> (f32, f32) {
-    let fam_name = wide_str("Segoe UI");
-    let mut family = ptr::null_mut();
-    GdipCreateFontFamilyFromName(fam_name.as_ptr(), ptr::null_mut(), &mut family);
-    if family.is_null() { return (max_w, 22.0); }
-    let mut font = ptr::null_mut();
-    GdipCreateFont(family, size, 0, UnitPixel, &mut font);
-    let mut fmt = ptr::null_mut();
-    GdipCreateStringFormat(0, 0, &mut fmt);
-    let layout = RectF { X: 0.0, Y: 0.0, Width: max_w, Height: 2000.0 };
-    let mut bounds = RectF { X: 0.0, Y: 0.0, Width: 0.0, Height: 0.0 };
-    let wtext = wide_str(text);
-    if !font.is_null() {
-        let (mut chars, mut lines) = (0i32, 0i32);
-        GdipMeasureString(g, wtext.as_ptr(), (wtext.len() - 1) as i32, font, &layout, fmt, &mut bounds, &mut chars, &mut lines);
-    }
-    if !fmt.is_null() { GdipDeleteStringFormat(fmt); }
-    if !font.is_null() { GdipDeleteFont(font); }
-    GdipDeleteFontFamily(family);
-    (bounds.Width.ceil().max(24.0), bounds.Height.ceil().max(18.0))
-}
-
-unsafe fn draw_wrapped_text(g: *mut GpGraphics, text: &str, size: f32, color: u32, x: f32, y: f32, w: f32, h: f32) {
-    let fam_name = wide_str("Segoe UI");
-    let mut family = ptr::null_mut();
-    GdipCreateFontFamilyFromName(fam_name.as_ptr(), ptr::null_mut(), &mut family);
-    if family.is_null() { return; }
-    let mut font = ptr::null_mut();
-    GdipCreateFont(family, size, 0, UnitPixel, &mut font);
-    let mut fmt = ptr::null_mut();
-    GdipCreateStringFormat(0, 0, &mut fmt);
-    if !fmt.is_null() {
-        GdipSetStringFormatAlign(fmt, StringAlignmentNear);
-        GdipSetStringFormatLineAlign(fmt, StringAlignmentNear);
-        GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
-    }
-    let mut brush = ptr::null_mut();
-    GdipCreateSolidFill(color, &mut brush);
-    let rect = RectF { X: x, Y: y, Width: w, Height: h };
-    let wtext = wide_str(text);
-    if !font.is_null() && !brush.is_null() { GdipDrawString(g, wtext.as_ptr(), (wtext.len() - 1) as i32, font, &rect, fmt, brush as *mut GpBrush); }
-    if !brush.is_null() { GdipDeleteBrush(brush as *mut GpBrush); }
-    if !fmt.is_null() { GdipDeleteStringFormat(fmt); }
-    if !font.is_null() { GdipDeleteFont(font); }
-    GdipDeleteFontFamily(family);
-}
-
-unsafe fn draw_input_box(g: *mut GpGraphics, r: HitRect, value: &str, placeholder: &str, focused: bool, hovered: bool) {
-    let bg = if focused || hovered { argb(255, 48, 48, 54) } else { argb(255, 40, 40, 45) };
-    let border = if focused { argb(255, 245, 180, 36) } else { argb(255, 62, 62, 70) };
-    fill_round_rect(g, bg, r.x, r.y, r.w, r.h, 6.0);
-    stroke_round_rect(g, border, if focused { 1.4 } else { 1.0 }, r.x, r.y, r.w, r.h, 6.0);
-    let display = if value.is_empty() { if focused { "|".to_string() } else { placeholder.to_string() } } else if focused { format!("{value}|") } else { value.to_string() };
-    let col = if value.is_empty() && !focused { argb(255, 148, 150, 160) } else { argb(255, 244, 244, 248) };
-    draw_text(g, &display, 13.0, false, col, r.x + 12.0, r.y, r.w - 24.0, r.h, false);
+unsafe fn draw_sidebar_bg(g: *mut GpGraphics, w: f32, h: f32) {
+    // Subtle frosted-glass dark gradient mimicking wallpaper-tinted translucency
+    fill_rect(g, argb(255, 44, 48, 52), 0.0, 0.0, w, h);
+    fill_ellipse(g, argb(42, 160, 116, 86), w * 0.38, 18.0, 140.0, 140.0);
+    fill_ellipse(g, argb(38, 92, 134, 102), -20.0, h * 0.56, 220.0, 240.0);
+    fill_rect(g, argb(80, 28, 30, 34), 0.0, 0.0, w, h);
 }
 
 pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
-    let (w, h, pw, ph) = (ui.width.max(1) as f32, ui.height.max(1) as f32, ui.phys_width.max(1), ui.phys_height.max(1));
     unsafe {
+        let (pw, ph) = (ui.phys_width.max(1), ui.phys_height.max(1));
+        let (w, h) = (ui.width as f32, ui.height as f32);
         let mem_dc = CreateCompatibleDC(hdc);
         let mem_bmp = CreateCompatibleBitmap(hdc, pw, ph);
         let old_bmp = SelectObject(mem_dc, mem_bmp);
-        let mut g = ptr::null_mut();
+
+        let mut g: *mut GpGraphics = ptr::null_mut();
         GdipCreateFromHDC(mem_dc, &mut g);
         if !g.is_null() {
-            GdipScaleWorldTransform(g, ui.dpi_scale, ui.dpi_scale, MatrixOrderPrepend);
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+            GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
+            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            GdipScaleWorldTransform(g, ui.dpi_scale, ui.dpi_scale, MatrixOrderPrepend);
 
-            let (bg_main, bg_list, bg_top, bg_rail) = (argb(255, 39, 39, 43), argb(255, 32, 32, 36), argb(255, 31, 31, 35), argb(255, 24, 24, 28));
-            let (card_bg, card_hov, border) = (argb(255, 45, 45, 51), argb(255, 54, 54, 62), argb(255, 52, 52, 60));
-            let (gold, blue, blue_hi, green, red) = (argb(255, 245, 180, 36), argb(255, 37, 99, 235), argb(255, 96, 165, 250), argb(255, 74, 222, 128), argb(255, 248, 113, 113));
-            let (white, muted, dim) = (argb(255, 244, 244, 248), argb(255, 166, 168, 178), argb(255, 120, 122, 134));
+            // Palette (nnnlog/phone-link macOS Dark Glass)
+            let list_bg = argb(255, 28, 28, 30);
+            let detail_bg = argb(255, 22, 22, 24);
+            let card_bg = argb(255, 36, 36, 39);
+            let sel_bg = argb(255, 52, 52, 56);
+            let tile_bg = argb(150, 74, 78, 84);
+            let tile_hov = argb(190, 90, 94, 102);
+            let accent = argb(255, 10, 132, 255);
+            let border = argb(255, 48, 48, 52);
+            let white = argb(255, 245, 245, 247);
+            let muted = argb(255, 152, 152, 160);
+            let dim = argb(255, 106, 106, 114);
+            let green = argb(255, 48, 209, 88);
+            let red = argb(255, 255, 69, 58);
 
             let hits = ui.layout_hits(phone);
-            let connected = phone.transport != Transport::None;
-            let dot_color = match phone.transport { Transport::WifiApp | Transport::Adb => green, Transport::KdeConnect => blue_hi, Transport::None => dim };
 
             if ui.pane_mode {
-                fill_rect(g, argb(255, 22, 22, 26), 0.0, 0.0, w, h);
-                stroke_round_rect(g, border, 1.0, 0.5, 0.5, w - 1.0, h - 1.0, 12.0);
-                fill_round_rect(g, argb(255, 31, 31, 37), 16.0, 16.0, w - 32.0, 84.0, 12.0);
-                stroke_round_rect(g, border, 1.0, 16.0, 16.0, w - 32.0, 84.0, 12.0);
-                fill_round_rect(g, argb(40, 255, 114, 16), 28.0, 32.0, 44.0, 52.0, 10.0);
-                draw_phone_icon(g, 50.0, 58.0, argb(255, 255, 138, 43));
-                draw_text(g, &phone.device_name, 14.5, true, white, 82.0, 26.0, w - 110.0, 22.0, false);
-                fill_circle(g, dot_color, 86.5, 57.5, 3.5);
-                draw_text(g, phone.transport.label(), 11.5, false, muted, 95.0, 48.0, 140.0, 18.0, false);
-                if phone.battery_pct >= 0 {
-                    draw_battery(g, 83.0, 72.0, phone.battery_pct, phone.charging);
-                    let bat_lbl = if phone.charging { format!("{}%  ⚡", phone.battery_pct) } else { format!("{}%", phone.battery_pct) };
-                    draw_text(g, &bat_lbl, 11.5, true, white, 114.0, 68.0, 90.0, 18.0, false);
-                }
+                // === WINRUST START MENU SIDE PANE (Frosted Glass Aesthetic) ===
+                draw_sidebar_bg(g, w, h);
+                stroke_round_rect(g, argb(90, 255, 255, 255), 1.0, 0.5, 0.5, w - 1.0, h - 1.0, 14.0);
+
+                draw_phone_mini_icon(g, 16.0, 18.0);
+                draw_text(g, &phone.device_name, 14.5, true, white, 50.0, 18.0, w - 64.0, 22.0, false);
+                let sub = if phone.battery_pct >= 0 {
+                    format!("{}  •  {}%{}", phone.transport.label(), phone.battery_pct, if phone.charging { " ⚡" } else { "" })
+                } else {
+                    phone.transport.label().to_string()
+                };
+                draw_text(g, &sub, 11.5, false, if phone.wifi_is_fresh() { green } else { muted }, 50.0, 39.0, w - 64.0, 18.0, false);
+
+                // 2x2 Quick Tiles
                 for r in hits.iter() {
+                    let (t1, t2, active) = match r.id {
+                        ControlId::TileDnd => ("Do Not Disturb", if phone.dnd_enabled { "On" } else { "Off" }, phone.dnd_enabled),
+                        ControlId::TileRinger => ("Ringer", phone.ringer_mode.as_str(), phone.ringer_mode != "Sound"),
+                        ControlId::TileFindPhone => ("Find Phone", "Ring", false),
+                        ControlId::TileSendFiles => ("Send Files", "Pick", false),
+                        _ => continue,
+                    };
                     let hov = ui.hover_id == Some(r.id);
-                    let lbl = match r.id { ControlId::SendFile => "Send File", ControlId::SendClipboard => "Clipboard", ControlId::Screenshot => "Screenshot", ControlId::RingPhone => "Ring Phone", ControlId::OpenFullApp => "Open PhoneLink", ControlId::Refresh => "Refresh", _ => continue };
-                    let is_primary = r.id == ControlId::OpenFullApp;
-                    let fill_c = if is_primary { if hov { blue_hi } else { blue } } else if hov { card_hov } else { argb(255, 31, 31, 37) };
-                    fill_round_rect(g, fill_c, r.x, r.y, r.w, r.h, 9.0);
-                    if !is_primary { stroke_round_rect(g, border, 1.0, r.x, r.y, r.w, r.h, 9.0); }
-                    draw_text(g, lbl, 12.0, is_primary, white, r.x, r.y, r.w, r.h, true);
+                    fill_round_rect(g, if active { accent } else if hov { tile_hov } else { tile_bg }, r.x, r.y, r.w, r.h, 10.0);
+                    draw_text(g, t1, 11.5, true, white, r.x + 10.0, r.y + 5.0, r.w - 16.0, 16.0, false);
+                    draw_text(g, t2, 10.5, false, if active { white } else { muted }, r.x + 10.0, r.y + 21.0, r.w - 16.0, 15.0, false);
                 }
-                let notif_top = 206.0;
-                draw_text(g, &format!("Notifications ({})", phone.notifications.len()), 12.5, true, muted, 18.0, notif_top, w - 36.0, 22.0, false);
-                fill_rect(g, border, 16.0, notif_top + 24.0, w - 32.0, 1.0);
-                let list_bot = h - 76.0;
-                if phone.notifications.is_empty() {
-                    draw_text(g, if connected { "No active notifications" } else { "Open PhoneLink Companion on Wi-Fi" }, 12.0, false, dim, 20.0, notif_top + 48.0, w - 40.0, 40.0, true);
+
+                // Recent Notifications / Messages feed
+                let mut y = 178.0;
+                draw_text(g, "Recent Activity", 11.5, true, muted, 16.0, y, w - 32.0, 18.0, false);
+                y += 22.0;
+                if phone.notifications.is_empty() && phone.messages.is_empty() {
+                    fill_round_rect(g, argb(110, 30, 32, 36), 14.0, y, w - 28.0, 56.0, 10.0);
+                    draw_text(g, "No recent notifications or texts", 12.0, false, muted, 24.0, y, w - 48.0, 56.0, true);
                 } else {
-                    let mut ny = notif_top + 30.0;
-                    for (i, n) in phone.notifications.iter().enumerate() {
-                        if ny + 56.0 > list_bot { break; }
-                        fill_round_rect(g, argb(255, 31, 31, 37), 16.0, ny, w - 32.0, 52.0, 9.0);
-                        draw_text(g, &n.app, 10.5, true, gold, 26.0, ny + 4.0, w - 76.0, 14.0, false);
-                        let title = if n.title.is_empty() { &n.body } else { &n.title };
-                        draw_text(g, title, 12.0, true, white, 26.0, ny + 18.0, w - 70.0, 16.0, false);
-                        if !n.body.is_empty() && !n.title.is_empty() { draw_text(g, &n.body, 11.0, false, muted, 26.0, ny + 34.0, w - 52.0, 15.0, false); }
-                        if !n.key.is_empty() { draw_text(g, "×", 14.0, true, if ui.hover_id == Some(ControlId::DismissNotif(i)) { white } else { dim }, w - 42.0, ny + 4.0, 22.0, 22.0, true); }
-                        ny += 58.0;
+                    for n in phone.notifications.iter().take(4) {
+                        if y + 54.0 > h - 116.0 { break; }
+                        fill_round_rect(g, argb(135, 32, 34, 38), 14.0, y, w - 28.0, 50.0, 10.0);
+                        draw_app_badge(g, 22.0, y + 11.0, 26.0, &n.app);
+                        draw_text(g, &n.title, 12.0, true, white, 56.0, y + 7.0, w - 122.0, 17.0, false);
+                        draw_text_right(g, &n.time_str, 10.0, false, dim, w - 66.0, y + 7.0, 44.0, 16.0);
+                        draw_text(g, &n.body, 11.0, false, muted, 56.0, y + 25.0, w - 80.0, 17.0, false);
+                        y += 56.0;
+                    }
+                    for (addr, sender, body, tstr) in phone.sms_threads().into_iter().take(3) {
+                        if y + 54.0 > h - 116.0 { break; }
+                        fill_round_rect(g, argb(135, 32, 34, 38), 14.0, y, w - 28.0, 50.0, 10.0);
+                        let disp = if sender == addr { format_phone(&addr) } else { sender };
+                        draw_avatar(g, 35.0, y + 25.0, 13.0, &disp);
+                        draw_text(g, &disp, 12.0, true, white, 56.0, y + 7.0, w - 122.0, 17.0, false);
+                        draw_text_right(g, &tstr, 10.0, false, dim, w - 66.0, y + 7.0, 44.0, 16.0);
+                        draw_text(g, &body, 11.0, false, muted, 56.0, y + 25.0, w - 80.0, 17.0, false);
+                        y += 56.0;
                     }
                 }
-                if !ui.toast.is_empty() { draw_text(g, &ui.toast, 11.0, false, blue_hi, 16.0, h - 70.0, w - 32.0, 18.0, true); }
+
+                // Mini Now Playing bar
+                let my = h - 108.0;
+                fill_round_rect(g, argb(150, 52, 58, 56), 14.0, my, w - 28.0, 52.0, 12.0);
+                let mt = if phone.media.title.is_empty() { "No Media Playing" } else { &phone.media.title };
+                draw_text(g, mt, 11.5, true, white, 24.0, my + 5.0, w - 48.0, 17.0, true);
+                for (id, lbl) in [(ControlId::MediaPrev, "⏮"), (ControlId::MediaPlayPause, if phone.media.playing { "⏸" } else { "▶" }), (ControlId::MediaNext, "⏭")] {
+                    if let Some(r) = hits.iter().find(|h| h.id == id) {
+                        if ui.hover_id == Some(id) { fill_round_rect(g, tile_hov, r.x, r.y, r.w, r.h, 6.0); }
+                        draw_text(g, lbl, 13.0, true, white, r.x, r.y, r.w, r.h, true);
+                    }
+                }
+
+                // Bottom Open App + Refresh
+                for (id, lbl, bg) in [(ControlId::OpenFullApp, "Open PhoneLink", accent), (ControlId::Refresh, "↻", tile_bg)] {
+                    if let Some(r) = hits.iter().find(|h| h.id == id) {
+                        fill_round_rect(g, if ui.hover_id == Some(id) { tile_hov } else { bg }, r.x, r.y, r.w, r.h, 9.0);
+                        draw_text(g, lbl, 12.5, true, white, r.x, r.y, r.w, r.h, true);
+                    }
+                }
             } else {
-                fill_rect(g, bg_main, 0.0, 0.0, w, h);
-                fill_rect(g, bg_rail, 0.0, 0.0, RAIL_W, h);
-                fill_rect(g, border, RAIL_W - 1.0, 0.0, 1.0, h);
-                draw_phone_icon(g, RAIL_W * 0.5, TOP_H * 0.5, argb(255, 255, 138, 43));
+                // =============================================================
+                // FULL 3-COLUMN APP (nnnlog/phone-link design)
+                // =============================================================
+                const SIDE_W: f32 = 236.0;
+                const LIST_W: f32 = 272.0;
+                let detail_x = SIDE_W + LIST_W;
+                let detail_w = (w - detail_x).max(320.0);
 
-                let rail_active = ui.active_tab == AppTab::Notifications;
-                if rail_active || ui.hover_id == Some(ControlId::TabNotifications) {
-                    fill_round_rect(g, if rail_active { argb(40, 245, 180, 36) } else { card_hov }, 6.0, TOP_H + 10.0, RAIL_W - 12.0, 44.0, 8.0);
-                }
-                if !phone.notifications.is_empty() {
-                    fill_round_rect(g, gold, 8.0, TOP_H + 20.0, RAIL_W - 16.0, 22.0, 11.0);
-                    draw_text(g, &format!("+{}", phone.notifications.len()), 11.0, true, argb(255, 18, 18, 20), 8.0, TOP_H + 20.0, RAIL_W - 16.0, 22.0, true);
+                // Column 1: Left Frosted Sidebar
+                draw_sidebar_bg(g, SIDE_W, h);
+                fill_rect(g, argb(255, 56, 58, 62), SIDE_W - 1.0, 0.0, 1.0, h);
+
+                // Device header
+                draw_phone_mini_icon(g, 16.0, 18.0);
+                draw_text(g, &phone.device_name, 14.0, true, white, 48.0, 18.0, SIDE_W - 60.0, 20.0, false);
+                let bat_txt = if phone.battery_pct >= 0 {
+                    format!("{}%{}", phone.battery_pct, if phone.charging { " ⚡" } else { "" })
                 } else {
-                    draw_text(g, "0", 11.5, true, dim, 8.0, TOP_H + 20.0, RAIL_W - 16.0, 22.0, true);
+                    phone.transport.label().to_string()
+                };
+                let wifi_dot = if phone.wifi_is_fresh() { green } else { muted };
+                fill_ellipse(g, wifi_dot, 49.0, 44.0, 7.0, 7.0);
+                draw_text(g, &bat_txt, 11.5, false, argb(230, 220, 224, 230), 61.0, 38.0, SIDE_W - 72.0, 18.0, false);
+
+                // 2x3 Quick Control Tiles
+                for r in hits.iter() {
+                    let (t1, t2, active) = match r.id {
+                        ControlId::TileDnd => ("Do Not Disturb", if phone.dnd_enabled { "On" } else { "Off" }, phone.dnd_enabled),
+                        ControlId::TileRinger => ("Ringer", phone.ringer_mode.as_str(), phone.ringer_mode != "Sound"),
+                        ControlId::TileClipboard => ("Clipboard", "Send PC", false),
+                        ControlId::TileFindPhone => ("Find Phone", "Ring", false),
+                        ControlId::TileSendFiles => ("Send Files", "Pick/Drop", false),
+                        ControlId::TileScreenshot => ("Screenshot", "Capture", false),
+                        _ => continue,
+                    };
+                    let hov = ui.hover_id == Some(r.id);
+                    fill_round_rect(g, if active { accent } else if hov { tile_hov } else { tile_bg }, r.x, r.y, r.w, r.h, 10.0);
+                    draw_text(g, t1, 11.0, true, white, r.x + 9.0, r.y + 6.0, r.w - 14.0, 16.0, false);
+                    draw_text(g, t2, 10.5, false, if active { argb(235, 255, 255, 255) } else { argb(200, 200, 204, 212) }, r.x + 9.0, r.y + 22.0, r.w - 14.0, 15.0, false);
                 }
 
-                fill_rect(g, bg_top, RAIL_W, 0.0, w - RAIL_W, TOP_H);
-                fill_rect(g, border, RAIL_W, TOP_H - 1.0, w - RAIL_W, 1.0);
-                for (cid, tab, label) in [(ControlId::TabMessages, AppTab::Messages, "Messages"), (ControlId::TabCalls, AppTab::Calls, "Calls"), (ControlId::TabPhotos, AppTab::Photos, "Photos"), (ControlId::TabTools, AppTab::Tools, "Tools")] {
-                    if let Some(r) = hits.iter().find(|x| x.id == cid) {
-                        let active = ui.active_tab == tab;
-                        if ui.hover_id == Some(cid) && !active { fill_round_rect(g, card_hov, r.x, r.y, r.w, r.h, 6.0); }
-                        draw_text(g, label, 13.5, active, if active { white } else { muted }, r.x, r.y, r.w, r.h, true);
-                        if active { fill_round_rect(g, gold, r.x + 16.0, TOP_H - 3.0, r.w - 32.0, 3.0, 1.5); }
+                // Nav items with right-aligned badge counts
+                let nav_meta = [
+                    (ControlId::TabNotifications, AppTab::Notifications, "Notifications", phone.notifications.len()),
+                    (ControlId::TabMessages, AppTab::Messages, "Messages", phone.sms_threads().len()),
+                    (ControlId::TabCalls, AppTab::Calls, "Calls", phone.calls.len()),
+                    (ControlId::TabContacts, AppTab::Contacts, "Contacts", phone.contacts.len()),
+                    (ControlId::TabPhotos, AppTab::Photos, "Photos", phone.photos.len()),
+                ];
+                for (id, tab, label, count) in nav_meta {
+                    if let Some(r) = hits.iter().find(|h| h.id == id) {
+                        let sel = ui.active_tab == tab;
+                        let hov = ui.hover_id == Some(id);
+                        if sel { fill_round_rect(g, argb(170, 96, 100, 106), r.x, r.y, r.w, r.h, 8.0); }
+                        else if hov { fill_round_rect(g, argb(90, 96, 100, 106), r.x, r.y, r.w, r.h, 8.0); }
+                        // Accent dot/glyph
+                        fill_ellipse(g, if sel { white } else { accent }, r.x + 12.0, r.y + 11.0, 8.0, 8.0);
+                        draw_text(g, label, 13.0, sel, white, r.x + 28.0, r.y, r.w - 64.0, r.h, false);
+                        if count > 0 {
+                            draw_text_right(g, &count.to_string(), 11.5, false, argb(190, 210, 214, 222), r.x + r.w - 42.0, r.y, 32.0, r.h);
+                        }
                     }
                 }
 
-                let status_x = (w - 290.0).max(RAIL_W + 390.0);
-                fill_circle(g, dot_color, status_x, TOP_H * 0.5, 4.0);
-                draw_text(g, &phone.device_name, 12.5, true, white, status_x + 10.0, 0.0, 130.0, TOP_H, false);
-                if phone.battery_pct >= 0 {
-                    draw_battery(g, status_x + 142.0, TOP_H * 0.5 - 5.5, phone.battery_pct, phone.charging);
-                    draw_text(g, &format!("{}%", phone.battery_pct), 12.0, false, muted, status_x + 170.0, 0.0, 42.0, TOP_H, false);
-                }
-                if let Some(rr) = hits.iter().find(|x| x.id == ControlId::Refresh) {
-                    if ui.hover_id == Some(ControlId::Refresh) { fill_round_rect(g, card_hov, rr.x, rr.y, rr.w, rr.h, 6.0); }
-                    draw_text(g, "↻", 16.0, false, muted, rr.x, rr.y - 1.0, rr.w, rr.h, true);
+                // Bottom Now Playing card
+                let media_y = h - 98.0;
+                fill_round_rect(g, argb(150, 56, 62, 58), 12.0, media_y, SIDE_W - 24.0, 86.0, 12.0);
+                // Album art square (warm gradient coral/orange)
+                fill_round_rect(g, argb(255, 206, 92, 68), 22.0, media_y + 10.0, 42.0, 42.0, 8.0);
+                stroke_round_rect(g, argb(140, 255, 220, 200), 1.2, 29.0, media_y + 17.0, 28.0, 28.0, 14.0);
+                fill_ellipse(g, argb(180, 255, 235, 220), 40.0, media_y + 28.0, 6.0, 6.0);
+                let mtitle = if phone.media.title.is_empty() { "Nothing Playing" } else { &phone.media.title };
+                let martist = if phone.media.artist.is_empty() {
+                    if phone.media.app.is_empty() { "Phone Media" } else { &phone.media.app }
+                } else { &phone.media.artist };
+                draw_text(g, mtitle, 12.0, true, white, 72.0, media_y + 11.0, SIDE_W - 92.0, 18.0, false);
+                draw_text(g, martist, 11.0, false, argb(200, 210, 214, 218), 72.0, media_y + 29.0, SIDE_W - 92.0, 16.0, false);
+                for (id, lbl) in [(ControlId::MediaPrev, "⏮"), (ControlId::MediaPlayPause, if phone.media.playing { "⏸" } else { "▶" }), (ControlId::MediaNext, "⏭")] {
+                    if let Some(r) = hits.iter().find(|h| h.id == id) {
+                        if ui.hover_id == Some(id) { fill_round_rect(g, tile_hov, r.x, r.y, r.w, r.h, 6.0); }
+                        draw_text(g, lbl, 13.5, true, white, r.x, r.y, r.w, r.h, true);
+                    }
                 }
 
-                let (body_x, body_w) = (RAIL_W, (w - RAIL_W).max(300.0));
+                // Column 2 & 3 Backgrounds
+                if ui.active_tab == AppTab::Photos {
+                    fill_rect(g, detail_bg, SIDE_W, 0.0, w - SIDE_W, h);
+                } else {
+                    fill_rect(g, list_bg, SIDE_W, 0.0, LIST_W, h);
+                    fill_rect(g, border, detail_x - 1.0, 0.0, 1.0, h);
+                    fill_rect(g, detail_bg, detail_x, 0.0, detail_w, h);
+                }
+
                 match ui.active_tab {
-                    AppTab::Messages => {
-                        fill_rect(g, bg_list, body_x, TOP_H, LIST_W, h - TOP_H);
-                        fill_rect(g, border, body_x + LIST_W - 1.0, TOP_H, 1.0, h - TOP_H);
-                        if let Some(sr) = hits.iter().find(|x| x.id == ControlId::SearchInput) { draw_input_box(g, *sr, &ui.search_query, "Search messages", ui.focus == FocusField::SearchMessages, ui.hover_id == Some(ControlId::SearchInput)); }
-                        if let Some(nb) = hits.iter().find(|x| x.id == ControlId::SmsNewBtn) {
-                            fill_round_rect(g, if ui.hover_id == Some(ControlId::SmsNewBtn) { card_hov } else { card_bg }, nb.x, nb.y, nb.w, nb.h, 6.0);
-                            draw_text(g, "✎", 15.0, false, white, nb.x, nb.y, nb.w, nb.h, true);
+                    AppTab::Notifications => {
+                        // Middle column header
+                        draw_text(g, "Notifications", 15.0, true, white, SIDE_W + 14.0, 14.0, 140.0, 26.0, false);
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::ClearAllNotifs) {
+                            fill_round_rect(g, if ui.hover_id == Some(ControlId::ClearAllNotifs) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 13.0);
+                            stroke_round_rect(g, border, 1.0, r.x, r.y, r.w, r.h, 13.0);
+                            draw_text(g, "Clear All", 11.5, true, white, r.x, r.y, r.w, r.h, true);
                         }
-                        draw_text(g, "▾  Recent", 12.0, true, muted, body_x + 14.0, TOP_H + 56.0, 120.0, 22.0, false);
+                        let ordered = ui.ordered_notifs(phone);
+                        if ordered.is_empty() {
+                            draw_text(g, "No active notifications", 12.5, false, dim, SIDE_W + 16.0, 72.0, LIST_W - 32.0, 24.0, false);
+                        } else {
+                            if ui.selected_notif_key.is_empty() {
+                                ui.selected_notif_key = phone.notifications[ordered[0]].key.clone();
+                            }
+                            for r in hits.iter() {
+                                if let ControlId::NotifRow(vi) = r.id {
+                                    if let Some(&ni) = ordered.get(vi) {
+                                        let n = &phone.notifications[ni];
+                                        let sel = n.key == ui.selected_notif_key;
+                                        let hov = ui.hover_id == Some(r.id);
+                                        if sel { fill_round_rect(g, sel_bg, r.x, r.y, r.w, r.h, 10.0); }
+                                        else if hov { fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 10.0); }
+                                        draw_app_badge(g, r.x + 10.0, r.y + 10.0, 18.0, &n.app);
+                                        let app_lbl = if phone.is_pinned(&n.key) { format!("{} • Pinned", n.app) } else { n.app.clone() };
+                                        draw_text(g, &app_lbl, 11.0, false, muted, r.x + 34.0, r.y + 9.0, r.w - 94.0, 18.0, false);
+                                        draw_text_right(g, &n.time_str, 10.5, false, dim, r.x + r.w - 58.0, r.y + 9.0, 50.0, 18.0);
+                                        draw_text(g, &n.title, 12.5, true, white, r.x + 10.0, r.y + 28.0, r.w - 20.0, 17.0, false);
+                                        draw_text(g, &n.body, 11.5, false, muted, r.x + 10.0, r.y + 45.0, r.w - 20.0, 16.0, false);
+                                    }
+                                }
+                            }
+                        }
 
-                        let list_top = TOP_H + 84.0;
-                        GdipSetClipRect(g, body_x, list_top, LIST_W - 1.0, (h - list_top).max(1.0), CombineModeReplace);
+                        // Right detail view for selected notification
+                        if let Some(n) = phone.notifications.iter().find(|x| x.key == ui.selected_notif_key).or_else(|| phone.notifications.first()) {
+                            let pinned = phone.is_pinned(&n.key);
+                            for (id, lbl, act) in [(ControlId::NotifPinBtn, "📌", pinned), (ControlId::NotifDismissBtn, "×", false)] {
+                                if let Some(r) = hits.iter().find(|h| h.id == id) {
+                                    fill_round_rect(g, if act { accent } else if ui.hover_id == Some(id) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 15.0);
+                                    draw_text(g, lbl, 13.0, true, white, r.x, r.y, r.w, r.h, true);
+                                }
+                            }
+                            draw_app_badge(g, detail_x + 28.0, 62.0, 32.0, &n.app);
+                            draw_text(g, &n.app, 13.0, true, white, detail_x + 70.0, 60.0, detail_w - 100.0, 18.0, false);
+                            draw_text(g, &n.time_str, 11.5, false, muted, detail_x + 70.0, 78.0, detail_w - 100.0, 16.0, false);
+                            draw_text(g, &n.title, 18.0, true, white, detail_x + 28.0, 114.0, detail_w - 56.0, 28.0, false);
+                            draw_text_wrap(g, &n.body, 13.5, false, argb(235, 228, 228, 234), detail_x + 28.0, 150.0, detail_w - 56.0, h - 230.0);
+
+                            // Bottom Reply pill
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::NotifReplyInput) {
+                                fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 17.0);
+                                stroke_round_rect(g, if ui.focus == FocusField::NotifReply { accent } else { border }, 1.0, r.x, r.y, r.w, r.h, 17.0);
+                                let ph = if n.can_reply { "Reply..." } else { "Quick reply (supported apps)..." };
+                                let disp = if ui.notif_reply_text.is_empty() && ui.focus != FocusField::NotifReply { ph.to_string() }
+                                    else if ui.focus == FocusField::NotifReply { format!("{}|", ui.notif_reply_text) }
+                                    else { ui.notif_reply_text.clone() };
+                                draw_text(g, &disp, 12.5, false, if ui.notif_reply_text.is_empty() { dim } else { white }, r.x + 14.0, r.y, r.w - 24.0, r.h, false);
+                            }
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::NotifReplySendBtn) {
+                                fill_round_rect(g, if !ui.notif_reply_text.is_empty() { accent } else { card_bg }, r.x, r.y, r.w, r.h, 15.0);
+                                draw_text(g, "↑", 15.0, true, white, r.x, r.y, r.w, r.h, true);
+                            }
+                        } else {
+                            draw_text(g, "Select a notification to view details", 13.0, false, dim, detail_x, h * 0.45, detail_w, 28.0, true);
+                        }
+                    }
+                    AppTab::Messages => {
+                        draw_text(g, "Messages", 15.0, true, white, SIDE_W + 14.0, 14.0, 180.0, 26.0, false);
                         let threads = ui.filtered_threads(phone);
-                        if threads.is_empty() { draw_text(g, "No messages found", 12.5, false, dim, body_x + 16.0, list_top + 12.0, LIST_W - 32.0, 28.0, false); }
-                        else {
+                        if ui.selected_thread.is_empty() && ui.focus != FocusField::SmsTo {
+                            if let Some((a, _, _, _)) = threads.first() { ui.selected_thread = a.clone(); }
+                        }
+                        if threads.is_empty() {
+                            draw_text(g, "Syncing SMS threads over Wi-Fi...", 12.5, false, dim, SIDE_W + 14.0, 68.0, LIST_W - 28.0, 24.0, false);
+                        } else {
                             for r in hits.iter() {
                                 if let ControlId::SmsRow(i) = r.id {
-                                    if let Some((addr, sender, latest)) = threads.get(i) {
-                                        let active = !ui.selected_thread.is_empty() && crate::phone::norm_addr(addr) == crate::phone::norm_addr(&ui.selected_thread);
-                                        if active { fill_round_rect(g, argb(255, 48, 48, 56), r.x, r.y, r.w, r.h, 8.0); }
-                                        else if ui.hover_id == Some(r.id) { fill_round_rect(g, argb(255, 40, 40, 46), r.x, r.y, r.w, r.h, 8.0); }
+                                    if let Some((addr, sender, body, tstr)) = threads.get(i) {
+                                        let sel = !ui.selected_thread.is_empty() && norm_addr(&ui.selected_thread) == norm_addr(addr);
+                                        let hov = ui.hover_id == Some(r.id);
+                                        if sel { fill_round_rect(g, sel_bg, r.x, r.y, r.w, r.h, 10.0); }
+                                        else if hov { fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 10.0); }
                                         let disp = if sender == addr { format_phone(addr) } else { sender.clone() };
-                                        draw_avatar(g, r.x + 26.0, r.y + r.h * 0.5, 17.0, &disp);
-                                        draw_text(g, &disp, 13.0, true, white, r.x + 52.0, r.y + 8.0, r.w - 60.0, 20.0, false);
-                                        draw_wrapped_text(g, latest, 11.5, muted, r.x + 52.0, r.y + 28.0, r.w - 60.0, 32.0);
+                                        draw_avatar(g, r.x + 26.0, r.y + r.h * 0.5, 18.0, &disp);
+                                        draw_text(g, &disp, 13.0, true, white, r.x + 52.0, r.y + 8.0, r.w - 110.0, 18.0, false);
+                                        draw_text_right(g, tstr, 10.5, false, dim, r.x + r.w - 58.0, r.y + 8.0, 50.0, 18.0);
+                                        draw_text(g, body, 11.5, false, muted, r.x + 52.0, r.y + 28.0, r.w - 62.0, 24.0, false);
                                     }
                                 }
                             }
                         }
-                        GdipResetClip(g);
 
-                        let (cx, cw, hdr_h) = (body_x + LIST_W, (w - (body_x + LIST_W)).max(240.0), 62.0);
-                        fill_rect(g, bg_main, cx, TOP_H, cw, hdr_h);
-                        fill_rect(g, border, cx, TOP_H + hdr_h - 1.0, cw, 1.0);
+                        // Right top bar: Compose + Search pill
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::SmsNewBtn) {
+                            fill_round_rect(g, if ui.hover_id == Some(ControlId::SmsNewBtn) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 15.0);
+                            draw_text(g, "✎", 13.5, true, white, r.x, r.y, r.w, r.h, true);
+                        }
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::SearchInput) {
+                            fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 15.0);
+                            stroke_round_rect(g, if ui.focus == FocusField::Search { accent } else { border }, 1.0, r.x, r.y, r.w, r.h, 15.0);
+                            let sdisp = if ui.search_query.is_empty() && ui.focus != FocusField::Search { "Search".to_string() }
+                                else if ui.focus == FocusField::Search { format!("{}|", ui.search_query) }
+                                else { ui.search_query.clone() };
+                            draw_text(g, &sdisp, 12.0, false, if ui.search_query.is_empty() { dim } else { white }, r.x + 12.0, r.y, r.w - 22.0, r.h, false);
+                        }
+                        fill_rect(g, border, detail_x, 50.0, detail_w, 1.0);
 
+                        // Contact sub-header
                         if ui.selected_thread.is_empty() {
-                            if let Some(r) = hits.iter().find(|x| x.id == ControlId::SmsToInput) { draw_input_box(g, *r, &ui.sms_to, "To: enter phone number...", ui.focus == FocusField::SmsTo, ui.hover_id == Some(ControlId::SmsToInput)); }
-                            draw_text(g, "Select a conversation on the left or enter a phone number above", 13.0, false, dim, cx + 24.0, TOP_H + hdr_h + 40.0, cw - 48.0, 30.0, true);
+                            draw_text(g, "To:", 13.0, true, muted, detail_x + 18.0, 60.0, 32.0, 30.0, false);
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::SmsToInput) {
+                                fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 8.0);
+                                stroke_round_rect(g, if ui.focus == FocusField::SmsTo { accent } else { border }, 1.0, r.x, r.y, r.w, r.h, 8.0);
+                                let td = if ui.sms_to.is_empty() && ui.focus != FocusField::SmsTo { "Phone number...".to_string() }
+                                    else if ui.focus == FocusField::SmsTo { format!("{}|", ui.sms_to) }
+                                    else { ui.sms_to.clone() };
+                                draw_text(g, &td, 12.5, false, if ui.sms_to.is_empty() { dim } else { white }, r.x + 10.0, r.y, r.w - 16.0, r.h, false);
+                            }
                         } else {
-                            let conv = phone.conversation_for(&ui.selected_thread);
-                            let raw_sender = conv.last().map(|m| m.sender.as_str()).unwrap_or(&ui.selected_thread);
-                            let disp = if raw_sender == ui.selected_thread { format_phone(&ui.selected_thread) } else { raw_sender.to_string() };
-                            draw_avatar(g, cx + 36.0, TOP_H + hdr_h * 0.5, 18.0, &disp);
-                            draw_text(g, &disp, 15.5, true, white, cx + 64.0, TOP_H + 10.0, cw - 140.0, 22.0, false);
-                            draw_text(g, &format_phone(&ui.selected_thread), 11.5, false, muted, cx + 64.0, TOP_H + 33.0, cw - 140.0, 18.0, false);
-                            if let Some(cb) = hits.iter().find(|x| x.id == ControlId::HeaderCallBtn) {
-                                fill_round_rect(g, if ui.hover_id == Some(ControlId::HeaderCallBtn) { card_hov } else { card_bg }, cb.x, cb.y, cb.w, cb.h, 6.0);
-                                stroke_round_rect(g, border, 1.0, cb.x, cb.y, cb.w, cb.h, 6.0);
-                                draw_text(g, "📞", 14.0, false, white, cb.x, cb.y, cb.w, cb.h, true);
+                            let cname = phone.messages.iter().find(|m| norm_addr(&m.address) == norm_addr(&ui.selected_thread)).map(|m| m.sender.clone()).unwrap_or_else(|| ui.selected_thread.clone());
+                            let disp = if cname == ui.selected_thread { format_phone(&ui.selected_thread) } else { cname };
+                            draw_avatar(g, detail_x + 34.0, 76.0, 16.0, &disp);
+                            draw_text(g, &disp, 13.5, true, white, detail_x + 58.0, 58.0, detail_w - 120.0, 19.0, false);
+                            draw_text(g, &format_phone(&ui.selected_thread), 11.0, false, muted, detail_x + 58.0, 77.0, detail_w - 120.0, 16.0, false);
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::HeaderCallBtn) {
+                                fill_round_rect(g, if ui.hover_id == Some(ControlId::HeaderCallBtn) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 16.0);
+                                draw_text(g, "☎", 14.0, false, white, r.x, r.y, r.w, r.h, true);
                             }
+                        }
+                        fill_rect(g, border, detail_x, 102.0, detail_w, 1.0);
 
-                            let (chat_top, chat_bot) = (TOP_H + hdr_h, h - 68.0);
-                            let chat_h = (chat_bot - chat_top).max(40.0);
-                            GdipSetClipRect(g, cx, chat_top, cw, chat_h, CombineModeReplace);
-                            let max_bw = (cw * 0.68).clamp(180.0, 520.0);
-                            let mut measured = Vec::with_capacity(conv.len());
-                            let mut total_h = 16.0f32;
-                            for m in &conv {
-                                let (tw, th) = measure_wrapped(g, &m.body, 13.0, max_bw - 28.0);
-                                let (bw, bh) = ((tw + 28.0).clamp(64.0, max_bw), (th + 22.0).max(38.0));
-                                measured.push((bw, bh, *m));
-                                total_h += bh + 18.0;
+                        // Chat bubbles (iMessage style: gray left #2C2C2E, blue right #0A84FF)
+                        if !ui.selected_thread.is_empty() {
+                            let conv = phone.conversation_for(&ui.selected_thread);
+                            let mut by = h - 66.0 + ui.chat_scroll;
+                            let max_bw = (detail_w * 0.66).clamp(180.0, 440.0);
+                            for m in conv.iter().rev() {
+                                let cpl = ((max_bw - 26.0) / 7.1).max(16.0) as usize;
+                                let lines = ((m.body.chars().count() + cpl - 1) / cpl).clamp(1, 6);
+                                let bh = 16.0 + lines as f32 * 18.0;
+                                by -= bh + 8.0;
+                                if by + bh < 106.0 { break; }
+                                if by > h - 60.0 { continue; }
+                                let bw = ((m.body.chars().count() as f32 * 7.2 + 28.0).min(max_bw)).max(64.0);
+                                let bx = if m.is_me { w - 20.0 - bw } else { detail_x + 20.0 };
+                                fill_round_rect(g, if m.is_me { accent } else { argb(255, 44, 44, 46) }, bx, by, bw, bh, 15.0);
+                                draw_text_wrap(g, &m.body, 12.5, false, white, bx + 12.0, by + 7.0, bw - 24.0, bh - 12.0);
                             }
-                            let max_scroll = (total_h - chat_h).max(0.0);
-                            if ui.chat_scroll > max_scroll { ui.chat_scroll = max_scroll; }
-                            let mut y = if total_h <= chat_h { chat_top + 14.0 } else { chat_bot - total_h + ui.chat_scroll };
-                            for (bw, bh, m) in measured {
-                                if y + bh >= chat_top - 10.0 && y <= chat_bot + 10.0 {
-                                    if m.is_me {
-                                        let bx = cx + cw - 20.0 - bw;
-                                        fill_round_rect(g, blue, bx, y, bw, bh, 10.0);
-                                        draw_wrapped_text(g, &m.body, 13.0, white, bx + 14.0, y + 11.0, bw - 28.0, bh - 16.0);
-                                    } else {
-                                        draw_avatar(g, cx + 34.0, y + 16.0, 14.0, &disp);
-                                        let bx = cx + 56.0;
-                                        fill_round_rect(g, argb(255, 51, 51, 57), bx, y, bw, bh, 10.0);
-                                        draw_wrapped_text(g, &m.body, 13.0, white, bx + 14.0, y + 11.0, bw - 28.0, bh - 16.0);
-                                    }
-                                }
-                                y += bh + 18.0;
-                            }
-                            GdipResetClip(g);
                         }
 
-                        if let Some(r) = hits.iter().find(|x| x.id == ControlId::SmsBodyInput) { draw_input_box(g, *r, &ui.sms_body, "Send a message", ui.focus == FocusField::SmsBody, ui.hover_id == Some(ControlId::SmsBodyInput)); }
-                        if let Some(r) = hits.iter().find(|x| x.id == ControlId::SmsSendBtn) {
-                            fill_round_rect(g, if ui.hover_id == Some(ControlId::SmsSendBtn) { card_hov } else { card_bg }, r.x, r.y, r.w, r.h, 6.0);
-                            stroke_round_rect(g, border, 1.0, r.x, r.y, r.w, r.h, 6.0);
-                            draw_send_icon(g, r.x + r.w * 0.5, r.y + r.h * 0.5, if ui.sms_body.trim().is_empty() { muted } else { gold });
+                        // Bottom composer
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::SmsAttachBtn) {
+                            fill_round_rect(g, if ui.hover_id == Some(ControlId::SmsAttachBtn) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 15.0);
+                            draw_text(g, "+", 17.0, false, muted, r.x, r.y - 1.0, r.w, r.h, true);
+                        }
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::SmsBodyInput) {
+                            fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 17.0);
+                            stroke_round_rect(g, if ui.focus == FocusField::SmsBody { accent } else { border }, 1.0, r.x, r.y, r.w, r.h, 17.0);
+                            let bd = if ui.sms_body.is_empty() && ui.focus != FocusField::SmsBody { "Text Message".to_string() }
+                                else if ui.focus == FocusField::SmsBody { format!("{}|", ui.sms_body) }
+                                else { ui.sms_body.clone() };
+                            draw_text(g, &bd, 12.5, false, if ui.sms_body.is_empty() { dim } else { white }, r.x + 14.0, r.y, r.w - 24.0, r.h, false);
+                        }
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::SmsSendBtn) {
+                            fill_round_rect(g, if !ui.sms_body.is_empty() { accent } else { card_bg }, r.x, r.y, r.w, r.h, 15.0);
+                            draw_text(g, "↑", 15.0, true, white, r.x, r.y, r.w, r.h, true);
                         }
                     }
                     AppTab::Calls => {
-                        let (mx, mw) = (body_x + 24.0, (body_w - 48.0).max(240.0));
-                        if let Some(r) = hits.iter().find(|x| x.id == ControlId::CallNumberInput) { draw_input_box(g, *r, &ui.call_number, "Enter phone number to dial...", ui.focus == FocusField::CallNumber, ui.hover_id == Some(ControlId::CallNumberInput)); }
-                        if let Some(r) = hits.iter().find(|x| x.id == ControlId::CallDialBtn) {
-                            fill_round_rect(g, if ui.hover_id == Some(ControlId::CallDialBtn) { green } else { argb(255, 34, 197, 94) }, r.x, r.y, r.w, r.h, 6.0);
-                            draw_text(g, "Call", 13.0, true, argb(255, 16, 16, 20), r.x, r.y, r.w, r.h, true);
+                        draw_text(g, "Calls", 15.0, true, white, SIDE_W + 14.0, 14.0, 160.0, 26.0, false);
+                        if ui.selected_call_number.is_empty() {
+                            if let Some(c) = phone.calls.first() { ui.selected_call_number = c.number.clone(); }
                         }
-                        if phone.calls.is_empty() { draw_text(g, "No recent calls synced.", 13.0, false, dim, mx, TOP_H + 80.0, mw, 30.0, false); }
-                        else {
+                        for r in hits.iter() {
+                            if let ControlId::CallRow(i) = r.id {
+                                if let Some(c) = phone.calls.get(i) {
+                                    let sel = !ui.selected_call_number.is_empty() && norm_addr(&ui.selected_call_number) == norm_addr(&c.number);
+                                    let hov = ui.hover_id == Some(r.id);
+                                    if sel { fill_round_rect(g, sel_bg, r.x, r.y, r.w, r.h, 10.0); }
+                                    else if hov { fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 10.0); }
+                                    let disp = if c.name == c.number { format_phone(&c.number) } else { c.name.clone() };
+                                    draw_avatar(g, r.x + 24.0, r.y + r.h * 0.5, 16.0, &disp);
+                                    let name_col = if c.call_type == "Missed" { red } else { white };
+                                    draw_text(g, &disp, 13.0, true, name_col, r.x + 48.0, r.y + 8.0, r.w - 104.0, 18.0, false);
+                                    draw_text_right(g, &c.time_str, 10.5, false, dim, r.x + r.w - 58.0, r.y + 8.0, 50.0, 18.0);
+                                    draw_text(g, &c.call_type, 11.5, false, if c.call_type == "Missed" { red } else { muted }, r.x + 48.0, r.y + 27.0, r.w - 64.0, 16.0, false);
+                                }
+                            }
+                        }
+
+                        // Top-right Dialpad toggle + Search
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::CallDialpadToggle) {
+                            fill_round_rect(g, if ui.show_dialpad { accent } else if ui.hover_id == Some(ControlId::CallDialpadToggle) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 15.0);
+                            draw_text(g, "#", 14.0, true, white, r.x, r.y, r.w, r.h, true);
+                        }
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::SearchInput) {
+                            fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 15.0);
+                            draw_text(g, "Search", 12.0, false, dim, r.x + 12.0, r.y, r.w - 22.0, r.h, false);
+                        }
+
+                        if ui.show_dialpad {
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::CallNumberInput) {
+                                fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 10.0);
+                                stroke_round_rect(g, if ui.focus == FocusField::CallNumber { accent } else { border }, 1.0, r.x, r.y, r.w, r.h, 10.0);
+                                let cd = if ui.call_number.is_empty() { "Enter number...".to_string() } else { ui.call_number.clone() };
+                                draw_text(g, &cd, 16.0, true, if ui.call_number.is_empty() { dim } else { white }, r.x, r.y, r.w, r.h, true);
+                            }
                             for r in hits.iter() {
-                                if let ControlId::CallRow(i) = r.id {
-                                    if let Some(c) = phone.calls.get(i) {
-                                        fill_round_rect(g, if ui.hover_id == Some(r.id) { card_hov } else { card_bg }, r.x, r.y, r.w, r.h, 8.0);
-                                        let disp = if c.name == c.number { format_phone(&c.number) } else { c.name.clone() };
-                                        draw_avatar(g, r.x + 26.0, r.y + r.h * 0.5, 15.0, &disp);
-                                        draw_text(g, &disp, 13.0, true, white, r.x + 50.0, r.y + 6.0, r.w - 210.0, 18.0, false);
-                                        draw_text(g, &format_phone(&c.number), 11.5, false, muted, r.x + 50.0, r.y + 25.0, r.w - 210.0, 16.0, false);
-                                        draw_text(g, &format!("{}  •  {}s", c.call_type, c.duration_s), 12.0, true, if c.call_type == "Missed" { red } else { muted }, r.x + r.w - 155.0, r.y, 140.0, r.h, true);
+                                if let ControlId::DialKey(ch) = r.id {
+                                    fill_round_rect(g, if ui.hover_id == Some(r.id) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 28.0);
+                                    draw_text(g, &ch.to_string(), 19.0, true, white, r.x, r.y, r.w, r.h, true);
+                                }
+                            }
+                            if let Some(r) = hits.iter().find(|h| h.id == ControlId::CallDialBtn) {
+                                fill_round_rect(g, green, r.x, r.y, r.w, r.h, 20.0);
+                                draw_text(g, "☎  Call", 14.0, true, white, r.x, r.y, r.w, r.h, true);
+                            }
+                        } else if !ui.selected_call_number.is_empty() {
+                            let history = phone.calls_for(&ui.selected_call_number);
+                            let disp = history.first().map(|c| if c.name == c.number { format_phone(&c.number) } else { c.name.clone() }).unwrap_or_else(|| format_phone(&ui.selected_call_number));
+                            let cx = detail_x + detail_w * 0.5;
+                            draw_avatar(g, cx, 114.0, 34.0, &disp);
+                            draw_text(g, &disp, 17.5, true, white, detail_x + 20.0, 158.0, detail_w - 40.0, 24.0, true);
+                            draw_text(g, &format_phone(&ui.selected_call_number), 12.5, false, muted, detail_x + 20.0, 182.0, detail_w - 40.0, 18.0, true);
+
+                            for (id, lbl) in [(ControlId::CallDetailCallBtn, "☎ Call"), (ControlId::CallDetailMsgBtn, "💬 Message"), (ControlId::CallDetailCopyBtn, "Copy")] {
+                                if let Some(r) = hits.iter().find(|h| h.id == id) {
+                                    fill_round_rect(g, if ui.hover_id == Some(id) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 16.0);
+                                    draw_text(g, lbl, 12.0, true, white, r.x, r.y, r.w, r.h, true);
+                                }
+                            }
+
+                            // Call history card
+                            let card_x = detail_x + 28.0;
+                            let card_w = detail_w - 56.0;
+                            let card_h = (history.len().min(6) as f32 * 48.0).max(56.0);
+                            fill_round_rect(g, card_bg, card_x, 264.0, card_w, card_h, 12.0);
+                            for (idx, c) in history.iter().take(6).enumerate() {
+                                let cy = 264.0 + idx as f32 * 48.0;
+                                if idx > 0 { fill_rect(g, border, card_x + 14.0, cy, card_w - 28.0, 1.0); }
+                                let missed = c.call_type == "Missed";
+                                draw_text(g, if c.time_str.is_empty() { &c.call_type } else { &c.time_str }, 12.5, true, if missed { red } else { white }, card_x + 16.0, cy + 7.0, card_w - 100.0, 18.0, false);
+                                draw_text(g, &c.call_type, 11.5, false, if missed { red } else { muted }, card_x + 16.0, cy + 25.0, card_w - 100.0, 16.0, false);
+                                draw_text_right(g, &format_duration(c.duration_s), 12.0, false, muted, card_x + card_w - 76.0, cy, 60.0, 48.0);
+                            }
+                        }
+                    }
+                    AppTab::Contacts => {
+                        draw_text(g, "Contacts", 15.0, true, white, SIDE_W + 14.0, 14.0, 160.0, 26.0, false);
+                        if let Some(r) = hits.iter().find(|h| h.id == ControlId::SearchInput) {
+                            fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 8.0);
+                            stroke_round_rect(g, if ui.focus == FocusField::Search { accent } else { border }, 1.0, r.x, r.y, r.w, r.h, 8.0);
+                            let sdisp = if ui.search_query.is_empty() && ui.focus != FocusField::Search { "Search contacts".to_string() }
+                                else if ui.focus == FocusField::Search { format!("{}|", ui.search_query) }
+                                else { ui.search_query.clone() };
+                            draw_text(g, &sdisp, 12.0, false, if ui.search_query.is_empty() { dim } else { white }, r.x + 10.0, r.y, r.w - 18.0, r.h, false);
+                        }
+                        let contacts = ui.filtered_contacts(phone);
+                        if contacts.is_empty() {
+                            draw_text(g, "Syncing contacts from phone...", 12.5, false, dim, SIDE_W + 14.0, 96.0, LIST_W - 28.0, 24.0, false);
+                        } else {
+                            for r in hits.iter() {
+                                if let ControlId::ContactRow(i) = r.id {
+                                    if let Some(ct) = contacts.get(i) {
+                                        let sel = ui.selected_contact_idx == i;
+                                        let hov = ui.hover_id == Some(r.id);
+                                        if sel { fill_round_rect(g, sel_bg, r.x, r.y, r.w, r.h, 9.0); }
+                                        else if hov { fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 9.0); }
+                                        draw_avatar(g, r.x + 22.0, r.y + r.h * 0.5, 14.0, &ct.name);
+                                        draw_text(g, &ct.name, 13.0, true, white, r.x + 44.0, r.y + 7.0, r.w - 52.0, 17.0, false);
+                                        draw_text(g, &format_phone(&ct.number), 11.0, false, muted, r.x + 44.0, r.y + 25.0, r.w - 52.0, 15.0, false);
+                                    }
+                                }
+                            }
+                            if let Some(ct) = contacts.get(ui.selected_contact_idx).or_else(|| contacts.first()) {
+                                let cx = detail_x + detail_w * 0.5;
+                                draw_avatar(g, cx, 122.0, 36.0, &ct.name);
+                                draw_text(g, &ct.name, 18.5, true, white, detail_x + 20.0, 168.0, detail_w - 40.0, 26.0, true);
+                                draw_text(g, &format_phone(&ct.number), 13.0, false, muted, detail_x + 20.0, 194.0, detail_w - 40.0, 18.0, true);
+                                for (id, lbl) in [(ControlId::ContactCallBtn, "☎  Call"), (ControlId::ContactMsgBtn, "💬  Message")] {
+                                    if let Some(r) = hits.iter().find(|h| h.id == id) {
+                                        fill_round_rect(g, if ui.hover_id == Some(id) { sel_bg } else { card_bg }, r.x, r.y, r.w, r.h, 17.0);
+                                        draw_text(g, lbl, 12.5, true, white, r.x, r.y, r.w, r.h, true);
                                     }
                                 }
                             }
                         }
                     }
                     AppTab::Photos => {
-                        let (mx, mw) = (body_x + 24.0, (body_w - 48.0).max(240.0));
-                        if phone.photos.is_empty() { draw_text(g, "Syncing recent phone photos over Wi-Fi...", 13.0, false, dim, mx, TOP_H + 28.0, mw, 30.0, false); }
-                        else {
+                        draw_text(g, &format!("Photos ({})", phone.photos.len()), 16.0, true, white, SIDE_W + 20.0, 16.0, 260.0, 28.0, false);
+                        if phone.photos.is_empty() {
+                            draw_text(g, "Syncing recent phone photos over Wi-Fi...", 13.0, false, dim, SIDE_W + 20.0, 64.0, 360.0, 24.0, false);
+                        } else {
                             for r in hits.iter() {
                                 if let ControlId::PhotoTile(i) = r.id {
                                     if let Some(p) = phone.photos.get(i) {
-                                        fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 8.0);
+                                        fill_round_rect(g, card_bg, r.x, r.y, r.w, r.h, 10.0);
                                         let img = ui.get_or_load_photo(&p.path);
-                                        if !img.is_null() { draw_image_cover(g, img, r.x, r.y, r.w, r.h, 8.0); }
-                                        stroke_round_rect(g, if ui.hover_id == Some(r.id) { gold } else { border }, if ui.hover_id == Some(r.id) { 1.6 } else { 1.0 }, r.x, r.y, r.w, r.h, 8.0);
+                                        if !img.is_null() { draw_image_cover(g, img, r.x, r.y, r.w, r.h, 10.0); }
+                                        if ui.hover_id == Some(r.id) { stroke_round_rect(g, accent, 2.0, r.x, r.y, r.w, r.h, 10.0); }
                                     }
                                 }
                             }
                         }
                     }
-                    AppTab::Notifications => {
-                        let (mx, mw) = (body_x + 24.0, (body_w - 48.0).max(240.0));
-                        if phone.notifications.is_empty() { draw_text(g, "No active phone notifications.", 13.0, false, dim, mx, TOP_H + 28.0, mw, 30.0, false); }
-                        else {
-                            let mut ny = TOP_H + 24.0;
-                            for (i, n) in phone.notifications.iter().enumerate() {
-                                if ny + 62.0 > h - 24.0 { break; }
-                                fill_round_rect(g, card_bg, mx, ny, mw, 58.0, 9.0);
-                                draw_text(g, &n.app, 11.0, true, gold, mx + 14.0, ny + 5.0, 200.0, 16.0, false);
-                                draw_text(g, &n.title, 13.0, true, white, mx + 14.0, ny + 21.0, mw - 60.0, 18.0, false);
-                                draw_text(g, &n.body, 12.0, false, muted, mx + 14.0, ny + 38.0, mw - 60.0, 16.0, false);
-                                if !n.key.is_empty() { draw_text(g, "×", 16.0, true, if ui.hover_id == Some(ControlId::DismissNotif(i)) { white } else { dim }, mx + mw - 34.0, ny + 6.0, 26.0, 26.0, true); }
-                                ny += 66.0;
-                            }
-                        }
-                    }
-                    AppTab::Tools => {
-                        let (mx, mw) = (body_x + 24.0, (body_w - 48.0).max(240.0));
-                        for r in hits.iter() {
-                            let hov = ui.hover_id == Some(r.id);
-                            let lbl = match r.id { ControlId::SendFile => "Send File", ControlId::SendClipboard => "Send Clipboard", ControlId::Screenshot => "Screenshot", ControlId::RingPhone => "Ring Phone", _ => continue };
-                            fill_round_rect(g, if hov { card_hov } else { card_bg }, r.x, r.y, r.w, r.h, 8.0);
-                            stroke_round_rect(g, if hov { gold } else { border }, 1.0, r.x, r.y, r.w, r.h, 8.0);
-                            draw_text(g, lbl, 13.0, true, white, r.x, r.y, r.w, r.h, true);
-                        }
-                        fill_round_rect(g, card_bg, mx, TOP_H + 96.0, mw, 150.0, 10.0);
-                        stroke_round_rect(g, border, 1.0, mx, TOP_H + 96.0, mw, 150.0, 10.0);
-                        draw_text(g, "Drop any file here to send to your phone", 15.0, true, white, mx, TOP_H + 138.0, mw, 26.0, true);
-                        draw_text(g, "Transfers automatically over Wi-Fi (or USB ADB) → /sdcard/Download/", 12.5, false, muted, mx, TOP_H + 170.0, mw, 22.0, true);
-                    }
                 }
+
+                // Floating Toast Pill
                 if !ui.toast.is_empty() {
-                    fill_round_rect(g, argb(235, 24, 24, 28), w - 320.0, TOP_H + 12.0, 300.0, 30.0, 8.0);
-                    stroke_round_rect(g, gold, 1.0, w - 320.0, TOP_H + 12.0, 300.0, 30.0, 8.0);
-                    draw_text(g, &ui.toast, 12.0, true, white, w - 310.0, TOP_H + 12.0, 280.0, 30.0, true);
+                    fill_round_rect(g, argb(235, 34, 34, 38), w - 316.0, h - 92.0, 296.0, 30.0, 15.0);
+                    stroke_round_rect(g, accent, 1.0, w - 316.0, h - 92.0, 296.0, 30.0, 15.0);
+                    draw_text(g, &ui.toast, 12.0, true, white, w - 306.0, h - 92.0, 276.0, 30.0, true);
                 }
             }
+
             GdipDeleteGraphics(g);
         }
+
         BitBlt(hdc, 0, 0, pw, ph, mem_dc, 0, 0, SRCCOPY);
         SelectObject(mem_dc, old_bmp);
         DeleteObject(mem_bmp);

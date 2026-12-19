@@ -37,13 +37,14 @@ Measured side-by-side on Windows 11 with both apps actively connected and syncin
 
 ## Features
 
-- **Automatic Same-Wi-Fi Auto-Discovery:** PC broadcasts a lightweight UDP beacon (`41716`); the Android Companion app discovers your PC automatically and syncs over LAN (`41717`) with zero manual IP configuration. Also supports USB/Wireless ADB fallback and KDE Connect LAN discovery.
-- **Full SMS Conversations (Read & Send):** Split-pane Windows Phone Link-style layout with live message search, colorful contact avatars, full chronological incoming/outgoing chat bubbles with dynamic multi-line wrapping, and instant SMS replies right from your PC.
-- **Calls & Dialer:** View recent call history (Incoming, Outgoing, Missed + duration) and place calls on your phone from your desktop.
-- **Recent Photos Gallery:** Automatically syncs recent phone camera thumbnails over Wi-Fi into a clickable grid.
-- **Live Notification Mirroring & Dismiss:** Mirror active Android notifications in real time and dismiss them directly on your phone.
-- **Quick Actions:** Ring / Find My Phone, Send PC Clipboard to phone, Drag-and-Drop File Transfer straight to `/sdcard/Download/`, and ADB Phone Screenshot.
-- **WinRust Start Menu Side-Pane Mod:** Includes `--winrust-pane` mode + a WinRust mod (`%APPDATA%\WinRust\mods\phonelink-pane.txt`) that snaps a matching dark-glass PhoneLink companion pane directly beside WinRust's Start Menu whenever Start opens (`WS_EX_NOACTIVATE` so clicking actions won't dismiss Start).
+- **3-Column Frosted-Glass Desktop UI:** Clean left sidebar (phone status, 2×3 quick control tiles, badge-counted navigation, and a live Now Playing media widget), middle master list, and right detail pane — built with pure Win32 + GDI+ and Per-Monitor HiDPI V2 rendering.
+- **2×3 Quick Device Controls & Now Playing:** Toggle **Do Not Disturb**, cycle **Ringer** (`Sound` / `Vibrate` / `Silent`), **Find Phone**, **Send PC Clipboard**, **Send Files**, capture **ADB Screenshots**, and control phone media playback (`⏮ ⏯ ⏭`).
+- **Automatic Same-Wi-Fi Auto-Discovery:** PC broadcasts a lightweight UDP beacon (`41716`); the Android Companion app discovers your PC automatically and syncs over LAN (`41717`) with zero manual IP configuration and zero cloud accounts.
+- **Full SMS Conversations (Read & Send):** Live search, colorful initial avatars, timestamps, iMessage-style incoming/outgoing bubbles, file attach, and instant SMS replies.
+- **Notifications (Detail, Pin, Dismiss & Inline Reply):** Expand notifications in a dedicated detail view, pin important alerts, clear all, dismiss on phone, or send inline replies directly to supported apps.
+- **Calls, Dialpad & Contacts:** Browse call history grouped per contact (with red Missed highlights & duration), open a built-in numeric dialpad, and browse/search your phone's Contacts directory.
+- **Recent Photos Gallery:** Automatically syncs recent phone camera thumbnails over Wi-Fi into a clickable 4-column grid.
+- **WinRust Start Menu Side-Pane Mod:** Includes `--winrust-pane` mode + a WinRust mod (`%APPDATA%\WinRust\mods\phonelink-pane.txt`) and logon Scheduled Task (`PhoneLinkRustPane`) that snaps a matching frosted-glass PhoneLink companion pane directly beside WinRust's Start Menu whenever Start opens (`WS_EX_NOACTIVATE` so clicking actions won't dismiss Start).
 
 ---
 

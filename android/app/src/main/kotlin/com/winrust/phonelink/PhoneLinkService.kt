@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.BatteryManager
@@ -21,13 +22,16 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,6 +42,10 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -125,7 +133,6 @@ class PhoneLinkService : Service() {
                         discoveredPort = port
                     }
                 } catch (_: Throwable) {
-                    // Timeout; loop again
                 }
             }
         } catch (_: Throwable) {
@@ -140,7 +147,8 @@ class PhoneLinkService : Service() {
             val ip = manualPcIp.trim().ifEmpty { discoveredIp }
             if (ip.isNotEmpty()) {
                 try {
-                    val payload = buildSyncPayload()
+                    val includeContacts = (tick % 10 == 0)
+                    val payload = buildSyncPayload(includeContacts)
                     val cmd = postSync(ip, discoveredPort, payload)
                     status.value = status.value.copy(
                         running = true,
@@ -151,11 +159,10 @@ class PhoneLinkService : Service() {
                     if (cmd.isNotEmpty()) {
                         executeCommand(ip, discoveredPort, cmd)
                     }
-                    // Upload recent photo thumbnails periodically (every ~15s)
                     if (tick % 5 == 0) {
                         uploadRecentPhotos(ip, discoveredPort)
                     }
-                } catch (e: Throwable) {
+                } catch (_: Throwable) {
                     status.value = status.value.copy(
                         connected = false,
                         lastAction = "Waiting for PC ($ip)...",
@@ -163,12 +170,29 @@ class PhoneLinkService : Service() {
                 }
             }
             tick++
-            try { Thread.sleep(3000) } catch (_: InterruptedException) { break }
+            try { Thread.sleep(2500) } catch (_: InterruptedException) { break }
         }
     }
 
-    private fun buildSyncPayload(): String {
-        val sb = StringBuilder(2048)
+    private fun formatTime(ms: Long): String {
+        if (ms <= 0L) return ""
+        val now = Calendar.getInstance()
+        val cal = Calendar.getInstance().apply { timeInMillis = ms }
+        return if (now.get(Calendar.YEAR) == cal.get(Calendar.YEAR) &&
+            now.get(Calendar.DAY_OF_YEAR) == cal.get(Calendar.DAY_OF_YEAR)
+        ) {
+            SimpleDateFormat("h:mm a", Locale.US).format(Date(ms))
+        } else if (now.get(Calendar.YEAR) == cal.get(Calendar.YEAR) &&
+            now.get(Calendar.DAY_OF_YEAR) - cal.get(Calendar.DAY_OF_YEAR) == 1
+        ) {
+            "Yesterday"
+        } else {
+            SimpleDateFormat("MMM d", Locale.US).format(Date(ms))
+        }
+    }
+
+    private fun buildSyncPayload(includeContacts: Boolean): String {
+        val sb = StringBuilder(4096)
         sb.append("name=").append(Build.MODEL.replace('\n', ' ')).append('\n')
 
         val batIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -179,19 +203,45 @@ class PhoneLinkService : Service() {
         if (pct >= 0) sb.append("battery=").append(pct).append('\n')
         sb.append("charging=").append(if (plugged) "1" else "0").append('\n')
 
-        // Active notifications
+        // DND & Ringer status
+        val nm = getSystemService(NotificationManager::class.java)
+        val dnd = try {
+            nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+        } catch (_: Throwable) { false }
+        sb.append("dnd=").append(if (dnd) "1" else "0").append('\n')
+
+        val am = getSystemService(AudioManager::class.java)
+        val ringer = when (try { am.ringerMode } catch (_: Throwable) { AudioManager.RINGER_MODE_NORMAL }) {
+            AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
+            AudioManager.RINGER_MODE_SILENT -> "Silent"
+            else -> "Sound"
+        }
+        sb.append("ringer=").append(ringer).append('\n')
+
+        // Active notifications + Now Playing media
         PhoneLinkNotificationListener.instance?.refreshAll()
-        for (n in PhoneLinkNotificationListener.current.take(20)) {
+        val media = PhoneLinkNotificationListener.nowPlaying
+        if (media.title.isNotEmpty()) {
+            sb.append("media=")
+                .append(if (media.playing) "1" else "0").append('\t')
+                .append(clean(media.app)).append('\t')
+                .append(clean(media.title)).append('\t')
+                .append(clean(media.artist)).append('\n')
+        }
+        for (n in PhoneLinkNotificationListener.current.take(25)) {
             sb.append("notif=")
                 .append(clean(n.key)).append('\t')
                 .append(clean(n.app)).append('\t')
                 .append(clean(n.title)).append('\t')
-                .append(clean(n.body)).append('\n')
+                .append(clean(n.body)).append('\t')
+                .append(if (n.canReply) "1" else "0").append('\t')
+                .append(clean(n.timeStr)).append('\n')
         }
 
-        // Full SMS history (both inbox & sent) for real conversation threads
+        val contacts = loadContactMap()
+
+        // Full SMS history
         if (hasPerm(Manifest.permission.READ_SMS)) {
-            val contacts = loadContactMap()
             try {
                 contentResolver.query(
                     Telephony.Sms.CONTENT_URI,
@@ -210,6 +260,7 @@ class PhoneLinkService : Service() {
                         val addr = cur.getString(0).orEmpty()
                         val body = cur.getString(1).orEmpty()
                         val msgType = cur.getInt(2)
+                        val dateMs = cur.getLong(3)
                         val isMe = if (msgType == Telephony.Sms.MESSAGE_TYPE_SENT) "1" else "0"
                         val name = lookupContact(contacts, addr)
                         if (addr.isNotEmpty() && body.isNotEmpty()) {
@@ -217,7 +268,8 @@ class PhoneLinkService : Service() {
                                 .append(clean(addr)).append('\t')
                                 .append(clean(name)).append('\t')
                                 .append(isMe).append('\t')
-                                .append(clean(body)).append('\n')
+                                .append(clean(body)).append('\t')
+                                .append(formatTime(dateMs)).append('\n')
                             count++
                         }
                     }
@@ -235,15 +287,16 @@ class PhoneLinkService : Service() {
                         CallLog.Calls.CACHED_NAME,
                         CallLog.Calls.TYPE,
                         CallLog.Calls.DURATION,
+                        CallLog.Calls.DATE,
                     ),
                     null,
                     null,
                     "${CallLog.Calls.DATE} DESC"
                 )?.use { cur ->
                     var count = 0
-                    while (cur.moveToNext() && count < 18) {
+                    while (cur.moveToNext() && count < 30) {
                         val num = cur.getString(0).orEmpty()
-                        val name = cur.getString(1).orEmpty()
+                        val name = cur.getString(1).orEmpty().ifEmpty { lookupContact(contacts, num) }
                         val type = when (cur.getInt(2)) {
                             CallLog.Calls.INCOMING_TYPE -> "Incoming"
                             CallLog.Calls.OUTGOING_TYPE -> "Outgoing"
@@ -251,15 +304,24 @@ class PhoneLinkService : Service() {
                             else -> "Call"
                         }
                         val dur = cur.getLong(3)
+                        val dateMs = cur.getLong(4)
                         sb.append("call=")
                             .append(clean(num)).append('\t')
                             .append(clean(name)).append('\t')
                             .append(type).append('\t')
-                            .append(dur).append('\n')
+                            .append(dur).append('\t')
+                            .append(formatTime(dateMs)).append('\n')
                         count++
                     }
                 }
             } catch (_: Throwable) {}
+        }
+
+        // Contacts directory (sent every ~25s)
+        if (includeContacts && hasPerm(Manifest.permission.READ_CONTACTS)) {
+            for ((cname, cnum) in loadContactList().take(120)) {
+                sb.append("contact=").append(clean(cname)).append('\t').append(clean(cnum)).append('\n')
+            }
         }
 
         return sb.toString()
@@ -277,7 +339,7 @@ class PhoneLinkService : Service() {
                 "${MediaStore.Images.Media.DATE_ADDED} DESC"
             )?.use { cur ->
                 var count = 0
-                while (cur.moveToNext() && count < 12) {
+                while (cur.moveToNext() && count < 16) {
                     val id = cur.getLong(0)
                     val name = cur.getString(1) ?: "photo_$id.jpg"
                     count++
@@ -346,6 +408,67 @@ class PhoneLinkService : Service() {
                         val vib = getSystemService(Vibrator::class.java)
                         vib?.vibrate(VibrationEffect.createOneShot(1200, VibrationEffect.DEFAULT_AMPLITUDE))
                     } catch (_: Throwable) {}
+                }
+            }
+            cmd == "dnd:toggle" -> {
+                val nm = getSystemService(NotificationManager::class.java)
+                try {
+                    if (nm.isNotificationPolicyAccessGranted) {
+                        val next = if (nm.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL)
+                            NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                        else
+                            NotificationManager.INTERRUPTION_FILTER_ALL
+                        nm.setInterruptionFilter(next)
+                        status.value = status.value.copy(lastAction = "Toggled Do Not Disturb")
+                    } else {
+                        mainHandler.post {
+                            try {
+                                startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            } catch (_: Throwable) {}
+                        }
+                        status.value = status.value.copy(lastAction = "Grant DND access on phone")
+                    }
+                } catch (_: Throwable) {}
+            }
+            cmd == "ringer:cycle" -> {
+                val am = getSystemService(AudioManager::class.java)
+                val nm = getSystemService(NotificationManager::class.java)
+                try {
+                    val next = when (am.ringerMode) {
+                        AudioManager.RINGER_MODE_NORMAL -> AudioManager.RINGER_MODE_VIBRATE
+                        AudioManager.RINGER_MODE_VIBRATE -> if (nm.isNotificationPolicyAccessGranted) AudioManager.RINGER_MODE_SILENT else AudioManager.RINGER_MODE_NORMAL
+                        else -> AudioManager.RINGER_MODE_NORMAL
+                    }
+                    am.ringerMode = next
+                    status.value = status.value.copy(lastAction = "Changed ringer mode")
+                } catch (_: Throwable) {}
+            }
+            cmd.startsWith("media:") -> {
+                val am = getSystemService(AudioManager::class.java)
+                val keyCode = when (cmd.removePrefix("media:")) {
+                    "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+                    else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                }
+                val now = SystemClock.uptimeMillis()
+                try {
+                    am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+                    am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+                    status.value = status.value.copy(lastAction = "Media: ${cmd.removePrefix("media:")}")
+                } catch (_: Throwable) {}
+            }
+            cmd == "clear_notifs" -> {
+                PhoneLinkNotificationListener.clearAll()
+                status.value = status.value.copy(lastAction = "Cleared all notifications")
+            }
+            cmd.startsWith("reply:") -> {
+                val payload = cmd.removePrefix("reply:")
+                val tab = payload.indexOf('\t')
+                if (tab > 0) {
+                    val key = payload.substring(0, tab).trim()
+                    val text = payload.substring(tab + 1).trim()
+                    val ok = PhoneLinkNotificationListener.reply(key, text)
+                    status.value = status.value.copy(lastAction = if (ok) "Replied to notification" else "Notification doesn't support inline reply")
                 }
             }
             cmd.startsWith("clipboard:") -> {
@@ -436,6 +559,32 @@ class PhoneLinkService : Service() {
             }
         } catch (_: Throwable) {}
         return map
+    }
+
+    private fun loadContactList(): List<Pair<String, String>> {
+        if (!hasPerm(Manifest.permission.READ_CONTACTS)) return emptyList()
+        val seen = LinkedHashMap<String, String>()
+        try {
+            contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
+                ),
+                null,
+                null,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+            )?.use { cur ->
+                while (cur.moveToNext()) {
+                    val name = cur.getString(0).orEmpty().trim()
+                    val num = cur.getString(1).orEmpty().trim()
+                    if (name.isNotEmpty() && num.isNotEmpty() && !seen.containsKey(name)) {
+                        seen[name] = num
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        return seen.entries.map { it.key to it.value }
     }
 
     private fun lookupContact(map: Map<String, String>, address: String): String {
