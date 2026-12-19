@@ -10,6 +10,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const APP_BYTES: &[u8] = include_bytes!("../../target/release/phonelink-rust.exe");
+const VCAM_BYTES: &[u8] = include_bytes!("../../vcam/phonelink-vcam.dll");
+const ICO_BYTES: &[u8] = include_bytes!("../../assets/phonelink-rust.ico");
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -46,6 +48,15 @@ fn install() -> Result<PathBuf, String> {
 
     fs::create_dir_all(&install_dir).map_err(|e| format!("Failed to create install folder: {e}"))?;
     fs::write(&target_exe, APP_BYTES).map_err(|e| format!("Failed to write phonelink-rust.exe: {e}"))?;
+    let target_ico = install_dir.join("phonelink-rust.ico");
+    let _ = fs::write(&target_ico, ICO_BYTES);
+    let target_vcam = install_dir.join("phonelink-vcam.dll");
+    if fs::write(&target_vcam, VCAM_BYTES).is_ok() {
+        let _ = Command::new("regsvr32.exe")
+            .args(["/s", &target_vcam.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
 
     // Write WinRust Start Menu side-pane mod
     let mod_dir = PathBuf::from(&appdata).join(r"WinRust\mods");

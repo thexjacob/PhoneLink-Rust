@@ -71,11 +71,13 @@ class PhoneLinkService : Service() {
     @Volatile private var discoveredPort: Int = SYNC_PORT
     private val uploadedPhotos = ConcurrentHashMap.newKeySet<String>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var cameraStreamer: PhoneCameraStreamer
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        cameraStreamer = PhoneCameraStreamer(applicationContext)
         startForegroundNotification()
         if (running.compareAndSet(false, true)) {
             status.value = status.value.copy(running = true)
@@ -90,6 +92,7 @@ class PhoneLinkService : Service() {
 
     override fun onDestroy() {
         running.set(false)
+        if (::cameraStreamer.isInitialized) cameraStreamer.stop()
         status.value = status.value.copy(running = false, connected = false)
         super.onDestroy()
     }
@@ -217,6 +220,12 @@ class PhoneLinkService : Service() {
             else -> "Sound"
         }
         sb.append("ringer=").append(ringer).append('\n')
+        if (::cameraStreamer.isInitialized) {
+            sb.append("camera=").append(if (cameraStreamer.isStreaming) "1" else "0").append('\n')
+            sb.append("camera_lens=").append(if (cameraStreamer.useBackCamera) "Back" else "Front").append('\n')
+            sb.append("torch=").append(if (cameraStreamer.torchOn) "1" else "0").append('\n')
+            sb.append("camera_rot=").append(cameraStreamer.autoRotationDeg).append('\n')
+        }
 
         // Active notifications + Now Playing media
         PhoneLinkNotificationListener.instance?.refreshAll()
@@ -397,6 +406,22 @@ class PhoneLinkService : Service() {
 
     private fun executeCommand(ip: String, port: Int, cmd: String) {
         when {
+            cmd == "camera:start" -> {
+                cameraStreamer.start(ip, port)
+                status.value = status.value.copy(lastAction = "Camera Link streaming")
+            }
+            cmd == "camera:stop" -> {
+                cameraStreamer.stop()
+                status.value = status.value.copy(lastAction = "Camera Link stopped")
+            }
+            cmd == "camera:switch" -> {
+                cameraStreamer.switchCamera(ip, port)
+                status.value = status.value.copy(lastAction = "Switched camera lens")
+            }
+            cmd == "camera:torch" -> {
+                cameraStreamer.toggleTorch()
+                status.value = status.value.copy(lastAction = "Toggled flashlight")
+            }
             cmd == "ring" -> {
                 status.value = status.value.copy(lastAction = "Ring triggered from PC")
                 mainHandler.post {

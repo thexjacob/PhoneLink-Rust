@@ -14,7 +14,20 @@ Start-Sleep -Milliseconds 200
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 Copy-Item -Path $SourceExe -Destination $TargetExe -Force
 
+# Optional Virtual Webcam DLL (DirectShow: "PhoneLink Rust Camera")
+$SourceVcam = Join-Path $PSScriptRoot "vcam\phonelink-vcam.dll"
+$TargetVcam = Join-Path $InstallDir "phonelink-vcam.dll"
+if (Test-Path $SourceVcam) {
+    try {
+        Copy-Item -Path $SourceVcam -Destination $TargetVcam -Force
+        Start-Process "regsvr32.exe" -ArgumentList "/s `"$TargetVcam`"" -Wait -ErrorAction SilentlyContinue
+    } catch { }
+}
+
 # 1. Start Menu & Desktop shortcuts
+$SourceIco = Join-Path $PSScriptRoot "assets\phonelink-rust.ico"
+$TargetIco = Join-Path $InstallDir "phonelink-rust.ico"
+if (Test-Path $SourceIco) { Copy-Item -Path $SourceIco -Destination $TargetIco -Force }
 $wsh = New-Object -ComObject WScript.Shell
 foreach ($lnkPath in @(
     (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\PhoneLink Rust.lnk"),
@@ -23,10 +36,11 @@ foreach ($lnkPath in @(
     $lnk = $wsh.CreateShortcut($lnkPath)
     $lnk.TargetPath = $TargetExe
     $lnk.WorkingDirectory = $InstallDir
-    $lnk.IconLocation = "$TargetExe,0"
-    $lnk.Description = "Lightweight Rust Phone Link (Wi-Fi + ADB + KDE Connect)"
+    $lnk.IconLocation = if (Test-Path $TargetIco) { "$TargetIco,0" } else { "$TargetExe,0" }
+    $lnk.Description = "Lightweight Rust Phone Link (Wi-Fi + ADB + Camera Link)"
     $lnk.Save()
 }
+Start-Process "ie4uinit.exe" -ArgumentList "-show" -ErrorAction SilentlyContinue
 
 # 2. WinRust Mod (%APPDATA%\WinRust\mods\phonelink-pane.txt)
 $modDir = Join-Path $env:APPDATA "WinRust\mods"

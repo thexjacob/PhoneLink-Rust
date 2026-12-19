@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/icon.jpg" width="128" height="128" alt="PhoneLink Rust Icon" />
+  <img src="docs/assets/icon.png" width="128" height="128" alt="PhoneLink Rust Icon" />
 </p>
 
 <h1 align="center">PhoneLink Rust</h1>
@@ -58,7 +58,8 @@ Measured side-by-side on Windows 11 with both apps actively connected and syncin
 - **Notifications (Detail, Pin, Dismiss & Inline Reply):** Expand notifications in a dedicated detail view, pin important alerts, clear all, dismiss on phone, or send inline replies directly to supported apps.
 - **Calls, Dialpad & Contacts:** Browse call history grouped per contact (with red Missed highlights & duration), open a built-in numeric dialpad, and browse/search your phone's Contacts directory.
 - **Recent Photos Gallery:** Automatically syncs recent phone camera thumbnails over Wi-Fi into a clickable 4-column grid.
-- **WinRust Start Menu Side-Pane Mod:** Includes `--winrust-pane` mode + a WinRust mod (`%APPDATA%\WinRust\mods\phonelink-pane.txt`) and logon Scheduled Task (`PhoneLinkRustPane`) that snaps a matching frosted-glass PhoneLink companion pane directly beside WinRust's Start Menu whenever Start opens (`WS_EX_NOACTIVATE` so clicking actions won't dismiss Start).
+- **Camera Link (Windows Virtual Webcam):** Stream your Android phone's Back or Front camera over Wi-Fi as a native DirectShow webcam (`PhoneLink Rust Camera` for Discord, Zoom, Chrome, Teams, OBS) plus a local `http://127.0.0.1:41717/camera.mjpeg` stream — with automatic device-orientation rotation, manual 90° rotation, flashlight toggle, and instant snapshots.
+- **WinRust Start Menu Side-Pane Mod:** Includes `--winrust-pane` mode + a WinRust mod (`%APPDATA%\WinRust\mods\phonelink-pane.txt`) and logon Scheduled Task (`PhoneLinkRustPane`) that snaps a theme-synced companion pane (with quick tiles, `Clear All` notifications, and inline media controls) directly beside WinRust's Start Menu whenever Start opens.
 
 ---
 

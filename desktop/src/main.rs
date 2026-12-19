@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod camera;
 mod phone;
 mod ui;
 
@@ -32,6 +33,7 @@ const WM_REFRESH_UI: u32 = WM_APP + 1;
 const WM_TOAST: u32 = WM_APP + 2;
 const TIMER_POLL: usize = 1;
 const TIMER_SNAP: usize = 2;
+const TIMER_CAM: usize = 3;
 
 fn wide_null(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
@@ -236,6 +238,7 @@ impl App {
             ControlId::TabCalls => { self.ui.active_tab = AppTab::Calls; self.ui.list_scroll = 0.0; self.ui.show_dialpad = false; }
             ControlId::TabContacts => { self.ui.active_tab = AppTab::Contacts; self.ui.list_scroll = 0.0; }
             ControlId::TabPhotos => { self.ui.active_tab = AppTab::Photos; self.ui.list_scroll = 0.0; }
+            ControlId::TabCamera => { self.ui.active_tab = AppTab::Camera; self.ui.list_scroll = 0.0; }
 
             // 2x3 Quick Control Tiles
             ControlId::TileDnd => { self.ui.toast = action_toggle_dnd(&self.phone); }
@@ -379,6 +382,17 @@ impl App {
                 }
             }
 
+            // Camera Link
+            ControlId::CamToggle => { self.ui.toast = action_camera_toggle(&self.phone); }
+            ControlId::CamSwitchLens => { self.ui.toast = action_camera_switch(&self.phone); }
+            ControlId::CamRotate => { self.ui.toast = action_camera_rotate(&self.phone); }
+            ControlId::CamToggleTorch => { self.ui.toast = action_camera_torch(&self.phone); }
+            ControlId::CamSnapshot => { self.ui.toast = action_camera_snapshot(&self.phone); }
+            ControlId::CamCopyUrl => {
+                write_clipboard_text(self.hwnd, "http://127.0.0.1:41717/camera.mjpeg");
+                self.ui.toast = "Copied MJPEG stream URL!".into();
+            }
+
             // Side-pane specific
             ControlId::Refresh => { self.ui.toast = "Refreshing...".into(); self.trigger_poll(); }
             ControlId::OpenFullApp => {
@@ -429,6 +443,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.trigger_poll();
             }
             else if wparam == TIMER_SNAP && app.ui.pane_mode { app.snap_to_winrust_start(); }
+            else if wparam == TIMER_CAM && !app.ui.pane_mode && app.ui.active_tab == AppTab::Camera {
+                let need_pull = app.phone.lock().ok().is_some_and(|p| !p.is_server_owner && p.camera_active);
+                if need_pull && pull_local_camera_frame(&app.phone) {
+                    app.invalidate();
+                }
+            }
             0
         }
         WM_REFRESH_UI => { app.invalidate(); 0 }
@@ -459,7 +479,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             GetCursorPos(&mut pt);
             ScreenToClient(hwnd, &mut pt);
             let lx = pt.x as f32 / app.ui.dpi_scale;
-            if !app.ui.pane_mode && app.ui.active_tab == AppTab::Messages && lx > 508.0 {
+            if !app.ui.pane_mode && app.ui.active_tab == AppTab::Messages && lx > 520.0 {
                 app.ui.chat_scroll = (app.ui.chat_scroll + delta * 0.45).max(0.0);
             } else {
                 app.ui.list_scroll = (app.ui.list_scroll - delta * 0.45).max(0.0);
@@ -590,7 +610,7 @@ fn main() {
 
         DragAcceptFiles(hwnd, 1);
         SetTimer(hwnd, TIMER_POLL, 4500, None);
-        if pane_mode { SetTimer(hwnd, TIMER_SNAP, 40, None); } else { ShowWindow(hwnd, SW_SHOW); }
+        if pane_mode { SetTimer(hwnd, TIMER_SNAP, 40, None); } else { SetTimer(hwnd, TIMER_CAM, 66, None); ShowWindow(hwnd, SW_SHOW); }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {

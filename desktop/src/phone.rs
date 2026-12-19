@@ -4,8 +4,21 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::camera::SharedCameraWriter;
+
+static SHM_WRITER: OnceLock<Mutex<Option<SharedCameraWriter>>> = OnceLock::new();
+
+fn push_frame_to_shm(jpeg: &[u8], rot_deg: i32) {
+    let mtx = SHM_WRITER.get_or_init(|| Mutex::new(SharedCameraWriter::new()));
+    if let Ok(mut guard) = mtx.lock() {
+        if let Some(w) = guard.as_mut() {
+            w.write_jpeg(jpeg, rot_deg);
+        }
+    }
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const KDE_PORT: u16 = 1716;
@@ -110,6 +123,13 @@ pub struct PhoneState {
     pub charging: bool,
     pub dnd_enabled: bool,
     pub ringer_mode: String,
+    pub camera_active: bool,
+    pub camera_lens: String,
+    pub camera_torch: bool,
+    pub camera_auto_rot: i32,
+    pub camera_user_rot: i32,
+    pub camera_jpeg: Vec<u8>,
+    pub camera_seq: u64,
     pub media: MediaState,
     pub notifications: Vec<NotificationItem>,
     pub pinned_notifs: Vec<String>,
@@ -137,6 +157,13 @@ impl PhoneState {
             charging: false,
             dnd_enabled: false,
             ringer_mode: "Sound".to_string(),
+            camera_active: false,
+            camera_lens: "Back".to_string(),
+            camera_torch: false,
+            camera_auto_rot: 90,
+            camera_user_rot: 0,
+            camera_jpeg: Vec::new(),
+            camera_seq: 0,
             media: MediaState::default(),
             notifications: Vec::new(),
             pinned_notifs: Vec::new(),
@@ -151,6 +178,10 @@ impl PhoneState {
             pending_file: None,
             is_server_owner: false,
         }
+    }
+
+    pub fn total_camera_rot(&self) -> i32 {
+        (((self.camera_auto_rot + self.camera_user_rot) % 360) + 360) % 360
     }
 
     pub fn wifi_is_fresh(&self) -> bool {
@@ -209,6 +240,11 @@ impl PhoneState {
         out.push_str(&format!("charging={}\n", if self.charging { 1 } else { 0 }));
         out.push_str(&format!("dnd={}\n", if self.dnd_enabled { 1 } else { 0 }));
         out.push_str(&format!("ringer={}\n", self.ringer_mode));
+        out.push_str(&format!("camera={}\n", if self.camera_active { 1 } else { 0 }));
+        out.push_str(&format!("camera_lens={}\n", self.camera_lens));
+        out.push_str(&format!("torch={}\n", if self.camera_torch { 1 } else { 0 }));
+        out.push_str(&format!("camera_rot={}\n", self.camera_auto_rot));
+        out.push_str(&format!("camera_user_rot={}\n", self.camera_user_rot));
         out.push_str(&format!("fresh={}\n", if self.wifi_is_fresh() { 1 } else { 0 }));
         if !self.media.title.is_empty() {
             out.push_str(&format!(
@@ -378,7 +414,56 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
         match stream.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => body.extend_from_slice(&chunk[..n]) }
     }
 
-    if method == "POST" && path == "/sync" {
+    if method == "POST" && path.starts_with("/camera_frame") {
+        if body.len() > 100 {
+            let req_rot = path.split_once("rot=").and_then(|(_, v)| v.parse::<i32>().ok());
+            let total_rot = if let Ok(mut s) = state.lock() {
+                if let Some(r) = req_rot { s.camera_auto_rot = r; }
+                let tr = s.total_camera_rot();
+                s.camera_jpeg = body.clone();
+                s.camera_seq = s.camera_seq.wrapping_add(1);
+                s.camera_active = true;
+                tr
+            } else {
+                req_rot.unwrap_or(90)
+            };
+            push_frame_to_shm(&body, total_rot);
+            on_update();
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    } else if method == "GET" && path == "/camera_latest.jpg" {
+        let jpg = state.lock().ok().map(|s| s.camera_jpeg.clone()).unwrap_or_default();
+        if !jpg.is_empty() {
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", jpg.len());
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&jpg);
+        } else {
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    } else if method == "GET" && path == "/camera.mjpeg" {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        if stream.write_all(hdr).is_err() { return; }
+        let mut last_seq = 0u64;
+        loop {
+            let next = state.lock().ok().and_then(|s| {
+                if !s.camera_jpeg.is_empty() && s.camera_seq != last_seq {
+                    Some((s.camera_seq, s.camera_jpeg.clone()))
+                } else {
+                    None
+                }
+            });
+            if let Some((seq, jpg)) = next {
+                last_seq = seq;
+                let part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len());
+                if stream.write_all(part.as_bytes()).is_err() || stream.write_all(&jpg).is_err() || stream.write_all(b"\r\n").is_err() {
+                    break;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        }
+    } else if method == "POST" && path == "/sync" {
         parse_sync_payload(&String::from_utf8_lossy(&body), &peer_ip, state);
         on_update();
         let next_cmd = state.lock().ok().and_then(|mut s| s.pending_cmds.pop_front()).unwrap_or_default();
@@ -405,6 +490,15 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
                     let fname = p.file_name().and_then(|x| x.to_str()).unwrap_or("file").to_string();
                     s.pending_file = Some(PendingFile { name: fname.clone(), path: p });
                     s.pending_cmds.push_back(format!("file:{fname}"));
+                } else if let Some(rot_s) = cmd.strip_prefix("camrot:") {
+                    if let Ok(r) = rot_s.parse::<i32>() {
+                        s.camera_user_rot = ((r % 360) + 360) % 360;
+                        if !s.camera_jpeg.is_empty() {
+                            let jpg = s.camera_jpeg.clone();
+                            let tr = s.total_camera_rot();
+                            push_frame_to_shm(&jpg, tr);
+                        }
+                    }
                 } else {
                     s.pending_cmds.push_back(cmd);
                 }
@@ -429,6 +523,8 @@ fn handle_wifi_client(mut stream: TcpStream, state: &Arc<Mutex<PhoneState>>, on_
 fn parse_sync_payload(text: &str, peer_ip: &str, state: &Arc<Mutex<PhoneState>>) {
     let (mut name, mut battery, mut charging) = (String::new(), -1, false);
     let (mut dnd, mut ringer) = (false, String::from("Sound"));
+    let (mut cam_active, mut cam_lens, mut cam_torch) = (false, String::from("Back"), false);
+    let (mut cam_rot, mut cam_user_rot) = (None::<i32>, None::<i32>);
     let mut media = MediaState::default();
     let (mut notifs, mut messages, mut calls, mut contacts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
@@ -440,6 +536,17 @@ fn parse_sync_payload(text: &str, peer_ip: &str, state: &Arc<Mutex<PhoneState>>)
         else if let Some(v) = line.strip_prefix("ringer=") {
             let r = v.trim();
             if !r.is_empty() { ringer = r.to_string(); }
+        } else if let Some(v) = line.strip_prefix("camera=") {
+            cam_active = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("camera_lens=") {
+            let l = v.trim();
+            if !l.is_empty() { cam_lens = l.to_string(); }
+        } else if let Some(v) = line.strip_prefix("torch=") {
+            cam_torch = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("camera_rot=") {
+            cam_rot = v.trim().parse::<i32>().ok();
+        } else if let Some(v) = line.strip_prefix("camera_user_rot=") {
+            cam_user_rot = v.trim().parse::<i32>().ok();
         } else if let Some(v) = line.strip_prefix("media=") {
             let p: Vec<&str> = v.splitn(4, '\t').collect();
             if p.len() == 4 {
@@ -511,6 +618,11 @@ fn parse_sync_payload(text: &str, peer_ip: &str, state: &Arc<Mutex<PhoneState>>)
         s.charging = charging;
         s.dnd_enabled = dnd;
         s.ringer_mode = ringer;
+        s.camera_active = cam_active;
+        s.camera_lens = cam_lens;
+        s.camera_torch = cam_torch;
+        if let Some(r) = cam_rot { s.camera_auto_rot = r; }
+        if let Some(ur) = cam_user_rot { s.camera_user_rot = ur; }
         s.media = media;
         s.notifications = notifs;
         s.messages = messages;
@@ -728,4 +840,82 @@ pub fn action_send_clipboard(state: &Arc<Mutex<PhoneState>>, text: &str) -> Stri
     let one_line = text.replace(['\r', '\n'], " ");
     if queue_wifi_cmd(state, format!("clipboard:{one_line}")) { return "Sent clipboard over Wi-Fi!".into(); }
     "Connect phone via Wi-Fi to sync clipboard".into()
+}
+
+pub fn pull_local_camera_frame(state: &Arc<Mutex<PhoneState>>) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], WIFI_SYNC_PORT)), Duration::from_millis(300)) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    if stream.write_all(b"GET /camera_latest.jpg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_err() { return false; }
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    let body = &buf[pos + 4..];
+    if body.len() < 100 { return false; }
+    if let Ok(mut s) = state.lock() {
+        if s.camera_jpeg.len() != body.len() || s.camera_jpeg.first() != body.first() {
+            s.camera_jpeg = body.to_vec();
+            s.camera_seq = s.camera_seq.wrapping_add(1);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn action_camera_toggle(state: &Arc<Mutex<PhoneState>>) -> String {
+    let active = state.lock().ok().map(|s| s.camera_active).unwrap_or(false);
+    let cmd = if active { "camera:stop" } else { "camera:start" };
+    if queue_wifi_cmd(state, cmd.into()) {
+        if let Ok(mut s) = state.lock() { s.camera_active = !active; }
+        return if active { "Stopping Phone Camera...".into() } else { "Starting Phone Camera...".into() };
+    }
+    "Connect phone over Wi-Fi for Camera Link".into()
+}
+
+pub fn action_camera_switch(state: &Arc<Mutex<PhoneState>>) -> String {
+    if queue_wifi_cmd(state, "camera:switch".into()) {
+        if let Ok(mut s) = state.lock() {
+            s.camera_lens = if s.camera_lens == "Back" { "Front".into() } else { "Back".into() };
+            return format!("Switched to {} camera", s.camera_lens);
+        }
+    }
+    "Connect phone over Wi-Fi to switch lens".into()
+}
+
+pub fn action_camera_torch(state: &Arc<Mutex<PhoneState>>) -> String {
+    if queue_wifi_cmd(state, "camera:torch".into()) {
+        if let Ok(mut s) = state.lock() {
+            s.camera_torch = !s.camera_torch;
+            return if s.camera_torch { "Flashlight: On".into() } else { "Flashlight: Off".into() };
+        }
+    }
+    "Connect phone over Wi-Fi to toggle flashlight".into()
+}
+
+pub fn action_camera_rotate(state: &Arc<Mutex<PhoneState>>) -> String {
+    let (new_rot, is_owner, jpg, total_rot) = if let Ok(mut s) = state.lock() {
+        s.camera_user_rot = (s.camera_user_rot + 90) % 360;
+        s.camera_seq = s.camera_seq.wrapping_add(1);
+        (s.camera_user_rot, s.is_server_owner, s.camera_jpeg.clone(), s.total_camera_rot())
+    } else {
+        return "Rotate failed".into();
+    };
+    if is_owner {
+        if !jpg.is_empty() { push_frame_to_shm(&jpg, total_rot); }
+    } else {
+        let _ = forward_cmd_to_local_daemon(&format!("camrot:{new_rot}"));
+    }
+    format!("Rotation: {total_rot}° (Auto + {new_rot}°)")
+}
+
+pub fn action_camera_snapshot(state: &Arc<Mutex<PhoneState>>) -> String {
+    let jpg = state.lock().ok().map(|s| s.camera_jpeg.clone()).unwrap_or_default();
+    if jpg.len() < 100 { return "Start Camera Link first to take a snapshot".into(); }
+    let pics = std::env::var("USERPROFILE").map(|h| PathBuf::from(h).join("Pictures")).unwrap_or_else(|_| PathBuf::from("."));
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let dest = pics.join(format!("PhoneLink_Cam_{ts}.jpg"));
+    if std::fs::write(&dest, &jpg).is_ok() {
+        let _ = Command::new("cmd").args(["/C", "start", "", &dest.to_string_lossy()]).creation_flags(CREATE_NO_WINDOW).spawn();
+        return format!("Saved {}", dest.file_name().unwrap_or_default().to_string_lossy());
+    }
+    "Failed to save snapshot".into()
 }

@@ -1,5 +1,9 @@
 desktop/target/
 desktop/installer/target/
+desktop/vcam/*.obj
+desktop/vcam/*.lib
+desktop/vcam/*.exp
+desktop/vcam/*.dll
 android/.gradle/
 android/build/
 android/app/build/
