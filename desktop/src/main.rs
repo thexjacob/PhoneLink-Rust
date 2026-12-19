@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod camera;
+mod crypto;
 mod phone;
 mod ui;
 
@@ -392,6 +393,7 @@ impl App {
                 write_clipboard_text(self.hwnd, "http://127.0.0.1:41717/camera.mjpeg");
                 self.ui.toast = "Copied MJPEG stream URL!".into();
             }
+            ControlId::PairPhone => { self.ui.toast = action_start_pairing(&self.phone); }
 
             // Side-pane specific
             ControlId::Refresh => { self.ui.toast = "Refreshing...".into(); self.trigger_poll(); }

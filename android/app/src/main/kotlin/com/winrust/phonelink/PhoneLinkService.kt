@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 data class LinkUiStatus(
     val running: Boolean = false,
     val connected: Boolean = false,
+    val paired: Boolean = false,
     val pcHost: String = "",
     val pcIp: String = "",
     val lastAction: String = "Listening for PhoneLink Rust on Wi-Fi...",
@@ -63,6 +64,47 @@ class PhoneLinkService : Service() {
         const val SYNC_PORT = 41717
         val status = MutableStateFlow(LinkUiStatus())
         @Volatile var manualPcIp: String = ""
+        @Volatile var lastSeenIp: String = ""
+
+        fun pairWithPin(ctx: Context, pin: String, onDone: (Boolean, String) -> Unit) {
+            val ip = manualPcIp.trim().ifEmpty { lastSeenIp }
+            if (ip.isEmpty()) {
+                onDone(false, "No PC found on Wi-Fi yet")
+                return
+            }
+            Thread {
+                try {
+                    val conn = (URL("http://$ip:$SYNC_PORT/pair").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 2500
+                        readTimeout = 3000
+                        setRequestProperty("X-Pair-Pin", pin.trim())
+                    }
+                    val code = conn.responseCode
+                    if (code == 200) {
+                        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        conn.disconnect()
+                        var id = ""
+                        var key = ""
+                        for (line in text.lines()) {
+                            if (line.startsWith("id=")) id = line.removePrefix("id=").trim()
+                            else if (line.startsWith("key=")) key = line.removePrefix("key=").trim()
+                        }
+                        if (id.isNotEmpty() && key.length == 64) {
+                            PairStore.save(ctx, id, key)
+                            status.value = status.value.copy(paired = true, lastAction = "Paired with AES-256-GCM encryption!")
+                            onDone(true, "Paired & Encrypted!")
+                            return@Thread
+                        }
+                    } else {
+                        conn.disconnect()
+                    }
+                    onDone(false, "Invalid PIN or pairing window closed")
+                } catch (e: Throwable) {
+                    onDone(false, "Pairing error: ${e.message}")
+                }
+            }.start()
+        }
     }
 
     private val running = AtomicBoolean(false)
@@ -131,9 +173,16 @@ class PhoneLinkService : Service() {
                         val ip = pkt.address.hostAddress ?: continue
                         val host = extractJsonStr(text, "host") ?: ip
                         val port = extractJsonInt(text, "port") ?: SYNC_PORT
+                        val id = extractJsonStr(text, "id").orEmpty()
+                        val pinnedId = PairStore.pcId(this)
+                        if (pinnedId.isNotEmpty() && id != pinnedId) {
+                            // Ignore unpaired / rogue PC beacons on shared Wi-Fi
+                            continue
+                        }
                         discoveredIp = ip
                         discoveredHost = host
                         discoveredPort = port
+                        lastSeenIp = ip
                     }
                 } catch (_: Throwable) {
                 }
@@ -147,8 +196,9 @@ class PhoneLinkService : Service() {
     private fun syncLoop() {
         var tick = 0
         while (running.get()) {
+            val paired = PairStore.isPaired(this)
             val ip = manualPcIp.trim().ifEmpty { discoveredIp }
-            if (ip.isNotEmpty()) {
+            if (ip.isNotEmpty() && paired) {
                 try {
                     val includeContacts = (tick % 10 == 0)
                     val payload = buildSyncPayload(includeContacts)
@@ -156,6 +206,7 @@ class PhoneLinkService : Service() {
                     status.value = status.value.copy(
                         running = true,
                         connected = true,
+                        paired = true,
                         pcHost = discoveredHost.ifEmpty { ip },
                         pcIp = ip,
                     )
@@ -168,9 +219,18 @@ class PhoneLinkService : Service() {
                 } catch (_: Throwable) {
                     status.value = status.value.copy(
                         connected = false,
-                        lastAction = "Waiting for PC ($ip)...",
+                        paired = paired,
+                        lastAction = "Waiting for paired PC ($ip)...",
                     )
                 }
+            } else if (ip.isNotEmpty() && !paired) {
+                status.value = status.value.copy(
+                    connected = false,
+                    paired = false,
+                    pcHost = discoveredHost.ifEmpty { ip },
+                    pcIp = ip,
+                    lastAction = "Found PC ($ip) — enter 6-digit PIN to pair",
+                )
             }
             tick++
             try { Thread.sleep(2500) } catch (_: InterruptedException) { break }
@@ -355,15 +415,18 @@ class PhoneLinkService : Service() {
                     if (!uploadedPhotos.add(name)) continue
                     val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                     val jpeg = loadThumbJpeg(uri) ?: continue
+                    val key = PairStore.keyBytes(this) ?: return
+                    val encJpeg = PhoneLinkCrypto.encrypt(key, jpeg)
                     val encName = URLEncoder.encode(name, "UTF-8")
                     val conn = (URL("http://$ip:$port/photo?name=$encName").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
                         connectTimeout = 2500
                         readTimeout = 3000
-                        setRequestProperty("Content-Type", "image/jpeg")
+                        setRequestProperty("Content-Type", "application/octet-stream")
+                        setRequestProperty("X-PL-Enc", "1")
                     }
-                    conn.outputStream.use { it.write(jpeg) }
+                    conn.outputStream.use { it.write(encJpeg) }
                     conn.responseCode
                     conn.disconnect()
                 }
@@ -391,17 +454,25 @@ class PhoneLinkService : Service() {
     }
 
     private fun postSync(ip: String, port: Int, body: String): String {
+        val key = PairStore.keyBytes(this) ?: throw IllegalStateException("Not paired")
+        val enc = PhoneLinkCrypto.encrypt(key, body.toByteArray(Charsets.UTF_8))
         val conn = (URL("http://$ip:$port/sync").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 2000
             readTimeout = 2500
-            setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            setRequestProperty("Content-Type", "application/octet-stream")
+            setRequestProperty("X-PL-Enc", "1")
         }
-        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        conn.outputStream.use { it.write(enc) }
+        if (conn.responseCode != 200) {
+            conn.disconnect()
+            throw IllegalStateException("Auth failed (${conn.responseCode})")
+        }
+        val respBytes = conn.inputStream.use { it.readBytes() }
         conn.disconnect()
-        return resp.trim()
+        val dec = PhoneLinkCrypto.decrypt(key, respBytes) ?: return ""
+        return String(dec, Charsets.UTF_8).trim()
     }
 
     private fun executeCommand(ip: String, port: Int, cmd: String) {
@@ -543,14 +614,18 @@ class PhoneLinkService : Service() {
                 status.value = status.value.copy(lastAction = "Dismissed notification")
             }
             cmd.startsWith("file:") -> {
-                val fname = cmd.removePrefix("file:").trim().ifEmpty { "download.bin" }
+                val rawName = cmd.removePrefix("file:").trim()
+                val fname = File(rawName).name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifEmpty { "download.bin" }
                 try {
+                    val key = PairStore.keyBytes(this) ?: return
                     val conn = (URL("http://$ip:$port/file").openConnection() as HttpURLConnection).apply {
                         connectTimeout = 3000
                         readTimeout = 15000
+                        setRequestProperty("X-PL-Id", PairStore.pcId(this@PhoneLinkService))
                     }
-                    val bytes = conn.inputStream.use { it.readBytes() }
+                    val encBytes = conn.inputStream.use { it.readBytes() }
                     conn.disconnect()
+                    val bytes = PhoneLinkCrypto.decrypt(key, encBytes) ?: return
                     val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                     dlDir.mkdirs()
                     File(dlDir, fname).writeBytes(bytes)

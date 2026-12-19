@@ -81,6 +81,7 @@ pub enum ControlId {
     CamRotate,
     CamSnapshot,
     CamCopyUrl,
+    PairPhone,
     // Side-pane specific
     OpenFullApp,
     Refresh,
@@ -390,6 +391,9 @@ impl UiState {
         // === 3-Column Full App Layout ===
         const SIDE_W: f32 = 248.0;
         const LIST_W: f32 = 272.0;
+
+        // 0. Top-right Pair / Lock button in sidebar header
+        hits.push(HitRect { id: ControlId::PairPhone, x: SIDE_W - 42.0, y: 18.0, w: 30.0, h: 30.0 });
 
         // 1. Left Sidebar: 2x3 Quick Control Tiles (icon over text, matching GitHub showcase)
         let tile_w = (SIDE_W - 32.0) * 0.5;
@@ -921,17 +925,24 @@ pub fn paint_window(hdc: HDC, ui: &mut UiState, phone: &PhoneState) {
                 draw_sidebar_bg(g, SIDE_W, h);
                 fill_rect(g, argb(255, 44, 50, 60), SIDE_W - 1.0, 0.0, 1.0, h);
 
-                // Device header
+                // Device header + Pair/E2EE lock button
                 draw_phone_mini_icon(g, 18.0, 18.0);
-                draw_text(g, &phone.device_name, 14.5, true, white, 50.0, 17.0, SIDE_W - 60.0, 21.0, false);
-                let bat_txt = if phone.battery_pct >= 0 {
+                draw_text(g, &phone.device_name, 14.5, true, white, 50.0, 17.0, SIDE_W - 96.0, 21.0, false);
+                let bat_txt = if let Some(pin) = phone.active_pair_pin() {
+                    format!("Pair PIN: {pin}")
+                } else if phone.battery_pct >= 0 {
                     format!("{} • {}%", phone.transport.label(), phone.battery_pct)
                 } else {
                     phone.transport.label().to_string()
                 };
-                let wifi_dot = if phone.wifi_is_fresh() { green } else { muted };
+                let wifi_dot = if phone.active_pair_pin().is_some() { argb(255, 245, 180, 36) } else if phone.wifi_is_fresh() { green } else { muted };
                 fill_ellipse(g, wifi_dot, 51.0, 44.0, 7.0, 7.0);
-                draw_text(g, &bat_txt, 11.5, false, argb(215, 190, 200, 216), 63.0, 38.0, SIDE_W - 72.0, 18.0, false);
+                draw_text(g, &bat_txt, 11.5, phone.active_pair_pin().is_some(), if phone.active_pair_pin().is_some() { argb(255, 255, 214, 102) } else { argb(215, 190, 200, 216) }, 63.0, 38.0, SIDE_W - 106.0, 18.0, false);
+                if let Some(r) = hits.iter().find(|h| h.id == ControlId::PairPhone) {
+                    let active = phone.active_pair_pin().is_some();
+                    fill_round_rect(g, if active { accent } else if ui.hover_id == Some(ControlId::PairPhone) { argb(255, 50, 58, 72) } else { argb(255, 39, 46, 57) }, r.x, r.y, r.w, r.h, 8.0);
+                    draw_glyph(g, "\u{E72E}", 13.0, white, r.x, r.y, r.w, r.h);
+                }
 
                 // 2x3 Quick Control Tiles (centered Fluent icon + bold title + muted sublabel)
                 let qtile_bg = argb(255, 39, 46, 57);

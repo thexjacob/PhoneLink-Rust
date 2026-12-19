@@ -88,6 +88,20 @@ class MainActivity : ComponentActivity() {
                             startLinkService()
                             Toast.makeText(this, "Reconnecting over Wi-Fi...", Toast.LENGTH_SHORT).show()
                         },
+                        onPairPin = { pin ->
+                            PhoneLinkService.pairWithPin(this, pin) { _, msg ->
+                                runOnUiThread {
+                                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                                    refreshTick.intValue++
+                                }
+                            }
+                        },
+                        onUnpair = {
+                            PairStore.clear(this)
+                            PhoneLinkService.status.value = PhoneLinkService.status.value.copy(paired = false, connected = false, lastAction = "Unpaired — enter PIN from PC")
+                            refreshTick.intValue++
+                        },
+                        isPaired = { PairStore.isPaired(this) },
                     )
                 }
             }
@@ -111,6 +125,7 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.READ_CALL_LOG,
             Manifest.permission.CALL_PHONE,
+            Manifest.permission.CAMERA,
         )
         if (Build.VERSION.SDK_INT >= 33) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -152,10 +167,15 @@ private fun CompanionScreen(
     onOpenAppInfo: () -> Unit,
     onOpenNotifAccess: () -> Unit,
     onRestartService: () -> Unit,
+    onPairPin: (String) -> Unit,
+    onUnpair: () -> Unit,
+    isPaired: () -> Boolean,
 ) {
     val _t = permTick
     val st by PhoneLinkService.status.collectAsState()
     var manualIp by remember { mutableStateOf(PhoneLinkService.manualPcIp) }
+    var pinInput by remember { mutableStateOf("") }
+    val pairedNow = st.paired || isPaired()
 
     val smsOk = checkPerm(Manifest.permission.READ_SMS) && checkPerm(Manifest.permission.SEND_SMS)
     val callsOk = checkPerm(Manifest.permission.READ_CALL_LOG) && checkPerm(Manifest.permission.CALL_PHONE)
@@ -182,15 +202,38 @@ private fun CompanionScreen(
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    if (st.connected) "Connected to ${st.pcHost}" else "Searching Wi-Fi for PC...",
+                    if (st.connected) "Connected & Encrypted (${st.pcHost})"
+                    else if (pairedNow) "Searching Wi-Fi for paired PC..."
+                    else "Not Paired — Enter PIN from PC",
                     color = if (st.connected) Color(0xFF4ADE80) else Color(0xFF60A5FA),
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 if (st.pcIp.isNotEmpty()) {
-                    Text("PC IP: ${st.pcIp}:${PhoneLinkService.SYNC_PORT}", color = Color(0xFF9CA3AF), fontSize = 12.sp)
+                    Text("PC IP: ${st.pcIp}:${PhoneLinkService.SYNC_PORT} • AES-256-GCM", color = Color(0xFF9CA3AF), fontSize = 12.sp)
                 }
                 Text(st.lastAction, color = Color(0xFFD1D5DB), fontSize = 12.sp)
+                if (pairedNow) {
+                    OutlinedButton(onClick = onUnpair, modifier = Modifier.fillMaxWidth()) {
+                        Text("Unpair PC", color = Color(0xFFF87171))
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = pinInput,
+                            onValueChange = { if (it.length <= 6) pinInput = it.filter { c -> c.isDigit() } },
+                            label = { Text("6-digit PIN from PC") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = { onPairPin(pinInput) },
+                            enabled = pinInput.length == 6,
+                        ) {
+                            Text("Pair")
+                        }
+                    }
+                }
             }
         }
 
